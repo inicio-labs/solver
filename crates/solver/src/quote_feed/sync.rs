@@ -462,7 +462,7 @@ struct Connection {
 }
 
 /// The sync loop's state.
-struct SyncLoop {
+pub(crate) struct SyncLoop {
     config: SyncConfig,
     health: Arc<FeedHealth>,
     outputs: SyncOutputs,
@@ -474,9 +474,35 @@ struct SyncLoop {
     current: Option<Current>,
     baseline: LagBaseline,
     copy: Option<FeedCopy>,
+    /// The session the copy came from (an older one's copy is kept until it
+    /// ages out or a new snapshot replaces it). Kept for tests only.
+    #[cfg(test)]
+    copy_session: Option<(u64, u64)>,
 }
 
 impl SyncLoop {
+    pub(crate) fn new(config: SyncConfig, health: Arc<FeedHealth>, outputs: SyncOutputs) -> Self {
+        Self {
+            config,
+            health,
+            outputs,
+            connections: HashMap::new(),
+            session: None,
+            session_context: None,
+            current: None,
+            baseline: LagBaseline::default(),
+            copy: None,
+            #[cfg(test)]
+            copy_session: None,
+        }
+    }
+
+    /// The session and seq of the copy, if there is one.
+    #[cfg(test)]
+    pub(crate) fn copy_at(&self) -> Option<((u64, u64), u64)> {
+        Some((self.copy_session?, self.copy.as_ref()?.seq()))
+    }
+
     fn close(&mut self, connection: u64) {
         if let Some(open) = self.connections.remove(&connection) {
             open.close.cancel();
@@ -485,7 +511,7 @@ impl SyncLoop {
 
     /// A new connection, and how the loop closes it. At the cap, the oldest
     /// connection that has not said `Hello` makes room; with none, `None`.
-    fn open(&mut self, connection: u64) -> Option<CancellationToken> {
+    pub(crate) fn open(&mut self, connection: u64) -> Option<CancellationToken> {
         if self.connections.len() >= self.config.max_connections {
             let oldest = self
                 .connections
@@ -541,6 +567,10 @@ impl SyncLoop {
             self.close(current.connection);
         }
         if !keep_copy && self.copy.take().is_some() {
+            #[cfg(test)]
+            {
+                self.copy_session = None;
+            }
             self.health.dropped();
         }
         self.health.set_phase(if self.copy.is_some() {
@@ -629,7 +659,7 @@ impl SyncLoop {
         });
     }
 
-    fn frame(&mut self, connection: u64, frame: proto::Frame, at: Instant) {
+    pub(crate) fn frame(&mut self, connection: u64, frame: proto::Frame, at: Instant) {
         let said_hello = match self.connections.get(&connection) {
             // Closed already: frames its reader had queued, a Hello too.
             None => return,
@@ -696,6 +726,10 @@ impl SyncLoop {
                             "quote feed: synced"
                         );
                         self.copy = Some(copy);
+                        #[cfg(test)]
+                        {
+                            self.copy_session = self.session;
+                        }
                     }
                     // A bad snapshot says nothing about the copy from before.
                     Err(CopyError::Mismatch) => self.resync(Resync::Mismatch, true),
@@ -724,7 +758,7 @@ impl SyncLoop {
         }
     }
 
-    fn closed(&mut self, connection: u64, reason: Option<Resync>) {
+    pub(crate) fn closed(&mut self, connection: u64, reason: Option<Resync>) {
         self.connections.remove(&connection);
         if self
             .current
@@ -746,17 +780,7 @@ pub async fn run_sync(
     cancel: CancellationToken,
 ) {
     let (events_tx, mut events) = mpsc::channel(64);
-    let mut sync = SyncLoop {
-        config,
-        health,
-        outputs,
-        connections: HashMap::new(),
-        session: None,
-        session_context: None,
-        current: None,
-        baseline: LagBaseline::default(),
-        copy: None,
-    };
+    let mut sync = SyncLoop::new(config, health, outputs);
     let mut next_connection = 0_u64;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {

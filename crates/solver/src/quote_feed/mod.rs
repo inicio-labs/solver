@@ -22,3 +22,6 @@ pub mod wire;
 pub mod proto {
     tonic::include_proto!("solver.quote.v1");
 }
+
+#[cfg(test)]
+mod tests;

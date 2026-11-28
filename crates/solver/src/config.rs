@@ -59,6 +59,11 @@ pub(crate) enum ConfigError {
     ZeroMakerIntakeLimit(&'static str),
     #[error("quote_feed: {0}")]
     QuoteFeed(&'static str),
+    #[error(
+        "engine.{setting}: this release has no public price API (it runs on the quote host, \
+         docs/quote-host-cutover.md); {why}"
+    )]
+    RemovedSetting { setting: String, why: &'static str },
     #[error("engine.{name} must be between {min} and {max}, got {value}")]
     SettingOutOfRange {
         name: &'static str,
@@ -131,8 +136,8 @@ pub struct SolverConfig {
 }
 
 /// `[quote_feed]`: where the solver sends its book, prices and settlement
-/// times. Sending is off by default; the feed thread still keeps the copy the
-/// in-process price API quotes from.
+/// times, for the quote hosts that serve the public price API. Off by
+/// default: then no quote host gets them, and nothing serves the API.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuoteFeedConfig {
@@ -319,48 +324,8 @@ pub struct EngineConfig {
     #[serde(default = "default_verify_interval_ms")]
     pub verify_interval_ms: u64,
 
-    // ── Public price-query HTTP API (wallets fetch token prices) ──────────────
-    // The endpoint we SERVE, from the Binance snapshot. It runs on its own OS
-    // thread.
-    /// Port the price-query API binds. Default 8080.
-    #[serde(default = "default_price_query_port")]
-    pub price_query_port: u16,
-    /// Bind address. Default `"127.0.0.1"` (loopback). Set `"0.0.0.0"` to expose
-    /// publicly — front it with a reverse proxy / rate limiter.
-    #[serde(default = "default_price_query_bind")]
-    pub price_query_bind: String,
-    /// Max token ids per batch (`/v1/prices?ids=`); over-limit → `400`. Default
-    /// 50, at most 400 (a full request must fit the API's 16 KiB buffer).
-    #[serde(default = "default_price_query_max_batch")]
-    pub price_query_max_batch: usize,
-    /// Per-request processing timeout in ms. Default 3000. The server's
-    /// timeout is this plus `swap_eta_wait_ms`.
-    #[serde(default = "default_price_query_timeout_ms")]
-    pub price_query_timeout_ms: u64,
-    /// Worker threads of the price API's own runtime. Default 2, so wallet
-    /// traffic can use at most two cores of the solver host.
-    #[serde(default = "default_price_query_workers")]
-    pub price_query_workers: usize,
-    /// Open connections the price API keeps at once; a connection over the
-    /// cap is closed at accept. Default 1024. At start the solver raises its
-    /// open-file limit as far as the system allows and lowers this cap (with a
-    /// warning) if the limit leaves less than the cap plus 256 descriptors for
-    /// its own connections and files.
-    #[serde(default = "default_price_query_max_connections")]
-    pub price_query_max_connections: usize,
-    /// How long a connection may take to send a request's headers, counted
-    /// from when it is ready for the next request, so an idle kept-alive
-    /// connection is closed after it too. Behind a load balancer it must stay
-    /// above the balancer's idle timeout (an AWS ALB's is 60 s by default),
-    /// or the balancer can send a request on a connection this end is
-    /// closing. Default 75000.
-    #[serde(default = "default_price_query_header_timeout_ms")]
-    pub price_query_header_timeout_ms: u64,
-    /// `/v2/swap-eta`: how long an at-market order that cannot fill in full
-    /// may wait for makers (the default and the maximum of its `wait_ms`).
-    /// `0` turns waiting off. Default 5000.
-    #[serde(default = "default_swap_eta_wait_ms")]
-    pub swap_eta_wait_ms: u64,
+    // ── Answer terms the quote feed sends to quote hosts (docs/quote-host.md);
+    // the public price API itself runs there, with its own limits.
     /// Decimal places of the returned price NUMBER: `"full"` or `"0"`..`"18"`.
     /// One value applied to the price; distinct from a token's on-chain
     /// decimals. Default `"full"` (exact, up to 18 places). Overridable per request.
@@ -489,30 +454,6 @@ fn default_verify_interval_ms() -> u64 {
     5_000
 }
 
-fn default_price_query_port() -> u16 {
-    8080
-}
-fn default_price_query_bind() -> String {
-    "127.0.0.1".to_string()
-}
-fn default_swap_eta_wait_ms() -> u64 {
-    5000
-}
-fn default_price_query_max_batch() -> usize {
-    50
-}
-fn default_price_query_timeout_ms() -> u64 {
-    3000
-}
-fn default_price_query_workers() -> usize {
-    2
-}
-fn default_price_query_max_connections() -> usize {
-    1024
-}
-fn default_price_query_header_timeout_ms() -> u64 {
-    75_000
-}
 fn default_price_precision() -> String {
     "full".to_string()
 }
@@ -671,6 +612,59 @@ fn check_quote_feed(feed: &QuoteFeedConfig) -> std::result::Result<(), ConfigErr
     Ok(())
 }
 
+/// `[engine]` settings of the solver's old public price API: it runs on the
+/// quote host now (quote-api.toml `[api]`).
+const REMOVED_ENGINE_SETTINGS: [&str; 8] = [
+    "price_query_port",
+    "price_query_bind",
+    "price_query_max_batch",
+    "price_query_timeout_ms",
+    "price_query_workers",
+    "price_query_max_connections",
+    "price_query_header_timeout_ms",
+    "swap_eta_wait_ms",
+];
+
+/// The removed settings left in `content`. Ignored with a warning while
+/// they say nothing this release cannot do; refused when they say the
+/// solver should serve the public API itself: a `price_query_bind` other
+/// than loopback (the load balancer may still point at it), or any of them
+/// with `[quote_feed]` off (nothing would serve the API). Kept in
+/// `solver.toml` through the rollback window, with the bind on loopback, they
+/// are what the release before needs (docs/quote-host-cutover.md, Rollback).
+fn check_removed_settings(
+    document: &toml::Value,
+    quote_feed_enabled: bool,
+) -> std::result::Result<Vec<&'static str>, ConfigError> {
+    let Some(engine) = document.get("engine").and_then(toml::Value::as_table) else {
+        return Ok(Vec::new());
+    };
+    let present: Vec<&'static str> = REMOVED_ENGINE_SETTINGS
+        .into_iter()
+        .filter(|setting| engine.contains_key(*setting))
+        .collect();
+    if let Some(bind) = engine.get("price_query_bind") {
+        let loopback = bind
+            .as_str()
+            .is_some_and(|bind| matches!(bind, "127.0.0.1" | "::1" | "localhost"));
+        if !loopback {
+            return Err(ConfigError::RemovedSetting {
+                setting: format!("price_query_bind = {bind}"),
+                why:
+                    "move the load balancer to the quote host first, then set it to \"127.0.0.1\" \
+                      or remove it",
+            });
+        }
+    }
+    if let (Some(setting), false) = (present.first(), quote_feed_enabled) {
+        return Err(ConfigError::RemovedSetting {
+            setting: (*setting).to_owned(),
+            why: "turn [quote_feed] on so a quote host serves it, or remove the setting",
+        });
+    }
+    Ok(present)
+}
+
 impl SolverConfig {
     pub fn load(path: &str) -> Result<Self> {
         let content = std::fs::read_to_string(path)
@@ -679,6 +673,15 @@ impl SolverConfig {
             toml::from_str(&content).context("Failed to parse config file")?;
         config.validate()?;
         config.warn_ignored_settings();
+        let document: toml::Value =
+            toml::from_str(&content).context("Failed to parse config file")?;
+        for setting in check_removed_settings(&document, config.quote_feed.enabled)? {
+            tracing::warn!(
+                setting = %format!("engine.{setting}"),
+                "ignored: the public price API runs on the quote host (quote-api.toml [api], \
+                 docs/quote-host.md); remove it after the rollback window"
+            );
+        }
         Ok(config)
     }
 
@@ -727,32 +730,6 @@ impl SolverConfig {
             }
         }
         for (name, value, min, max) in [
-            (
-                "price_query_workers",
-                u64::try_from(self.engine.price_query_workers).unwrap_or(u64::MAX),
-                1,
-                64,
-            ),
-            (
-                "price_query_max_connections",
-                u64::try_from(self.engine.price_query_max_connections).unwrap_or(u64::MAX),
-                1,
-                65_536,
-            ),
-            (
-                "price_query_header_timeout_ms",
-                self.engine.price_query_header_timeout_ms,
-                1_000,
-                600_000,
-            ),
-            // A full `/v1/prices?ids=` request must fit the API's 16 KiB
-            // request buffer (an id is about 33 bytes with its comma).
-            (
-                "price_query_max_batch",
-                u64::try_from(self.engine.price_query_max_batch).unwrap_or(u64::MAX),
-                1,
-                400,
-            ),
             (
                 "maker_unconfirmed_cancel_after_secs",
                 self.engine.maker_unconfirmed_cancel_after_secs,
@@ -940,33 +917,6 @@ mod tests {
     }
 
     #[test]
-    fn price_query_limits_must_be_in_range() {
-        let error = check(|c| c.engine.price_query_workers = 0);
-        assert!(error.contains("engine.price_query_workers"), "{error}");
-        let error = check(|c| c.engine.price_query_max_connections = 0);
-        assert!(
-            error.contains("engine.price_query_max_connections"),
-            "{error}"
-        );
-        let error = check(|c| c.engine.price_query_max_batch = 401);
-        assert!(error.contains("engine.price_query_max_batch"), "{error}");
-        let error = check(|c| c.engine.price_query_header_timeout_ms = 999);
-        assert!(
-            error.contains("engine.price_query_header_timeout_ms"),
-            "{error}"
-        );
-        accepted(|c| {
-            c.engine.price_query_workers = 1;
-            c.engine.price_query_max_connections = 1;
-            c.engine.price_query_header_timeout_ms = 1_000;
-        });
-        let defaults = example();
-        assert_eq!(defaults.engine.price_query_workers, 2);
-        assert_eq!(defaults.engine.price_query_max_connections, 1024);
-        assert_eq!(defaults.engine.price_query_header_timeout_ms, 75_000);
-    }
-
-    #[test]
     fn example_config_is_valid() {
         let config = example();
         config.validate().unwrap();
@@ -1076,6 +1026,35 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("asset_y_binance_asset"), "{error}");
+    }
+
+    #[test]
+    fn removed_price_api_settings_are_ignored_unless_they_ask_for_a_public_api() {
+        let check = |engine: &str, feed: bool| {
+            let document: toml::Value = toml::from_str(&format!("[engine]\n{engine}")).unwrap();
+            check_removed_settings(&document, feed).map_err(|error| error.to_string())
+        };
+        assert_eq!(check("", false), Ok(vec![]));
+        // On loopback, with the feed on: ignored (the warning lists them).
+        assert_eq!(
+            check(
+                "price_query_bind = \"127.0.0.1\"\nprice_query_port = 8080",
+                true
+            ),
+            Ok(vec!["price_query_port", "price_query_bind"])
+        );
+        // A public bind: the load balancer may still point here.
+        let error = check("price_query_bind = \"0.0.0.0\"", true).unwrap_err();
+        assert!(
+            error.contains("price_query_bind") && error.contains("quote host"),
+            "{error}"
+        );
+        // Any of them with the feed off: nothing would serve the API.
+        let error = check("price_query_port = 8080", false).unwrap_err();
+        assert!(
+            error.contains("price_query_port") && error.contains("[quote_feed]"),
+            "{error}"
+        );
     }
 
     /// A misspelled key must not load as if the setting had been applied.

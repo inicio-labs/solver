@@ -19,7 +19,7 @@ use std::time::Duration;
 use anyhow::{anyhow, Context, Result};
 use miden_protocol::account::AccountId;
 use thiserror::Error;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::oneshot;
 use tokio::task::LocalSet;
 use tokio_util::sync::CancellationToken;
 
@@ -27,10 +27,8 @@ use crate::client_factory::ClientFactory;
 use crate::config::SolverConfig;
 use crate::db;
 use crate::matcher::ClearingRuntime;
-use crate::matching::types::SwapBookSnapshot;
 use crate::pipeline::{self, PipelineConfig};
 use crate::price::{spawn_price_feed_thread, FeedMetrics};
-use crate::swap_eta::RememberedPrices;
 use crate::types::TokenId;
 
 #[derive(Debug, Error)]
@@ -491,53 +489,28 @@ pub async fn start(
         }
     };
 
-    // 12b. PRICE-QUERY API THREAD (public, read-only): its own OS thread +
-    //      multi-thread runtime so wallet traffic can't starve settlement. Serves
-    //      from memory only; never touches a `!Send` client.
-    let listen = format!(
-        "{}:{}",
-        config.engine.price_query_bind, config.engine.price_query_port
-    );
-    let price_api_cfg = match listen.parse() {
-        Ok(listen) => crate::price_api::PriceApiConfig {
-            listen,
-            max_batch: config.engine.price_query_max_batch,
-            timeout_ms: config.engine.price_query_timeout_ms,
-            workers: config.engine.price_query_workers,
-            max_connections: config.engine.price_query_max_connections,
-            header_timeout_ms: config.engine.price_query_header_timeout_ms,
-            swap_eta_wait_ms: config.engine.swap_eta_wait_ms,
-        },
-        Err(error) => {
-            let error = anyhow!("price-api listen address {listen}: {error}");
-            return Err(abort_startup(&cancel, threads, error).await);
-        }
-    };
-    let terms = answer_terms(&config);
-    // The registered tokens, with the decimals and tickers ingest startup has
-    // just recorded: the price API keeps them in memory, so public traffic
-    // never reads PostgreSQL. A registration change shows after a restart.
-    let tokens = match db_pool
-        .read(db::postgres_db::get_registered_tokens_tx)
-        .await
-    {
-        Ok(tokens) => tokens,
-        Err(error) => {
-            let error = anyhow::Error::from(error).context("load registered tokens");
-            return Err(abort_startup(&cancel, threads, error).await);
-        }
-    };
-    // 12b'. QUOTE FEED THREAD (docs/quote-feed.md): the only reader of the
-    //       matcher's book batches. It keeps the copy the price API quotes
-    //       from and, when `[quote_feed]` is on, sends it to the quote hosts.
-    //       Outside the shutdown join: nothing waits for it, and nothing a
-    //       quote host does reaches the matcher.
-    let (book_out, book_rx) = watch::channel(Arc::new(SwapBookSnapshot::default()));
-    let (remembered_out, remembered_rx) = watch::channel(Arc::new(RememberedPrices::new()));
-    let sending = config
-        .quote_feed
-        .enabled
-        .then(|| crate::quote_feed::source::Sending {
+    // 12b. QUOTE FEED THREAD (docs/quote-feed.md): the only reader of the
+    //      matcher's book batches. It keeps a copy of the book, works out the
+    //      remembered makers' prices and, when `[quote_feed]` is on, sends both
+    //      with the prices and settlement times to the quote hosts that serve
+    //      the public price API (docs/quote-host.md). Outside the shutdown
+    //      join: nothing waits for it, and nothing a quote host does reaches
+    //      the matcher.
+    let sending = if config.quote_feed.enabled {
+        // The registered tokens, with the decimals and tickers ingest startup
+        // has just recorded, for the quote hosts' answers; a registration
+        // change shows after a restart.
+        let tokens = match db_pool
+            .read(db::postgres_db::get_registered_tokens_tx)
+            .await
+        {
+            Ok(tokens) => tokens,
+            Err(error) => {
+                let error = anyhow::Error::from(error).context("load registered tokens");
+                return Err(abort_startup(&cancel, threads, error).await);
+            }
+        };
+        Some(crate::quote_feed::source::Sending {
             endpoints: config.quote_feed.endpoints.clone(),
             session: crate::quote_feed::source::Session {
                 network: config.quote_feed.network.clone(),
@@ -545,23 +518,26 @@ pub async fn start(
                 nonce: rand::random(),
                 build: crate::obs::build_id(),
                 context: crate::quote_feed::wire::Context {
-                    tokens: tokens.clone(),
-                    plan: market_plan.clone(),
-                    terms: terms.clone(),
+                    tokens,
+                    plan: market_plan,
+                    terms: answer_terms(&config),
                 },
             },
-        });
+        })
+    } else {
+        tracing::warn!(
+            "[quote_feed] is off: no quote host gets this solver's book and prices, so no public \
+             price API serves them"
+        );
+        None
+    };
     let spawned = crate::quote_feed::source::spawn_feed_thread(
         sending,
         crate::quote_feed::source::Inputs {
             batches: channels.feed_rx,
-            prices: channels.prices_rx.clone(),
-            stats: channels.stats_rx.clone(),
+            prices: channels.prices_rx,
+            stats: channels.stats_rx,
             fee_ppm: config.engine.clearing_fee_ppm,
-        },
-        crate::quote_feed::source::Outputs {
-            book: book_out,
-            remembered: remembered_out,
         },
         cancel.clone(),
     );
@@ -570,29 +546,8 @@ pub async fn start(
         return Err(abort_startup(&cancel, threads, error).await);
     }
 
-    let spawned = crate::price_api::spawn_price_api_thread(
-        price_api_cfg,
-        &terms,
-        crate::price_api::QuoteInputs {
-            prices: channels.prices_rx,
-            book: book_rx,
-            remembered: remembered_rx,
-            stats: channels.stats_rx,
-        },
-        tokens,
-        market_plan,
-        cancel.clone(),
-    );
-    let price_api_ready_rx = match spawned {
-        Ok((thread, ready_rx)) => {
-            threads.push(("price-api", thread));
-            ready_rx
-        }
-        Err(error) => return Err(abort_startup(&cancel, threads, error).await),
-    };
-
     // 12c. ROUTER THREAD (external liquidity RFQ websocket): its own OS thread +
-    //      multi-thread runtime (like the price-API) so DEX traffic can't stall
+    //      multi-thread runtime so DEX traffic can't stall
     //      settlement. Only spawned when enabled; allow-list tokens come from the
     //      `SOLVER_ROUTER_TOKENS` env var (comma-separated).
     let router_ready_rx = if config.engine.router_enabled {
@@ -716,7 +671,6 @@ pub async fn start(
         tokio::try_join!(
             ready(exec_ready_rx, "executor"),
             feed_ready,
-            ready(price_api_ready_rx, "price-api"),
             router_ready,
             gateway_ready,
         )
@@ -730,7 +684,7 @@ pub async fn start(
         let error = error.context("startup failed");
         return Err(abort_startup(&cancel, threads, error).await);
     }
-    tracing::info!("ingest + executor + price-feed + price-api threads ready; solver running");
+    tracing::info!("ingest + executor + price-feed threads ready; solver running");
 
     // 14. Await shutdown: cancellation, or any main-thread Send service
     //     exiting. The client threads are joined in step 15.
@@ -762,8 +716,7 @@ pub async fn start(
     Ok(())
 }
 
-/// The settings that shape quotes, sent to quote hosts in each `Hello` and
-/// used by the in-process price API.
+/// The `[engine]` settings that shape price answers, for the quote hosts.
 fn answer_terms(config: &SolverConfig) -> crate::price_api::AnswerTerms {
     crate::price_api::AnswerTerms {
         vs_currency: config

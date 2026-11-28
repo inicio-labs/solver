@@ -435,7 +435,7 @@ async fn a_copy_follows_the_solvers_writer_over_tcp() {
     let (_stats_tx, stats_rx) = watch::channel(Arc::new(SettlementStats::default()));
     let (book, _) = watch::channel(Arc::new(SwapBookSnapshot::default()));
     let (remembered, _) = watch::channel(Arc::new(RememberedPrices::new()));
-    crate::quote_feed::source::spawn_feed_thread(
+    crate::quote_feed::source::spawn_feed_thread_with(
         Some(crate::quote_feed::source::Sending {
             endpoints: vec![host.address.to_string()],
             session: session(1, 1),

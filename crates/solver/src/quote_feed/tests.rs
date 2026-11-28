@@ -1011,7 +1011,7 @@ async fn hostile_quote_hosts_do_not_slow_the_in_process_copy() {
     let (book, mut book_rx) = watch::channel(Arc::new(SwapBookSnapshot::default()));
     let (remembered, _) = watch::channel(Arc::new(RememberedPrices::new()));
     let cancel = CancellationToken::new();
-    super::source::spawn_feed_thread(
+    super::source::spawn_feed_thread_with(
         Some(super::source::Sending {
             endpoints,
             session: session(1, 1),

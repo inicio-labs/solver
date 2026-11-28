@@ -45,8 +45,14 @@ moving the ALB back to the solver's target (step 5 and after: see Rollback).
    until then, public traffic can still reach the solver's host. The solver keeps listening (and the
    shadow keeps working on loopback); `engine.price_query_bind` is not changed here, so reopening the
    rule is the whole rollback. The listener goes with the removal (step 6).
-6. **Removal**: once mainnet has passed the soak below, the removal PR takes the in-process price API,
-   its settings and its startup gate out of the solver.
+6. **Removal**: once mainnet has passed the soak below, the removal release takes the in-process price
+   API and its startup gate out of the solver; from then on only the quote host serves. Before
+   deploying it, set `engine.price_query_bind = "127.0.0.1"` and leave the other
+   `engine.price_query_*` and `engine.swap_eta_wait_ms` lines in `solver.toml` (they are ignored with
+   a warning, and the release before needs them). The release refuses to start with a public
+   `price_query_bind` (the load balancer may still point at it), or with any of them while
+   `[quote_feed]` is off (nothing would serve the API). Remove them once the rollback window (a week
+   on the removal release) is over.
 
 ## Soak passed (72 h, per network)
 
@@ -65,6 +71,6 @@ Up to step 5: the ALB back to the solver's target group (its port is open), then
 then the solver's `[quote_feed]` last (it changes nothing for the solver when no quote host
 listens). After step 5: reopen the solver's security group rule from the ALB first; the solver
 still listens, so nothing else changes. After step 6 (the removal release) there is no solver API
-to go back to: rolling back means deploying the release before it, with its `engine.price_query_*`
-settings (keep them in the solver's configuration until mainnet has run on the removal release for
-a week).
+to go back to: deploy the release before it with the kept `engine.price_query_*` lines,
+`engine.price_query_bind` back to its address before step 6 (for example `"0.0.0.0"`), and reopen the
+security group rule from the ALB; then the ALB back to the solver's target group.

@@ -48,7 +48,7 @@ server handles websocket transport. This path does not poll the database.
 ### 2.1 Components
 
 - **Router thread** (`crates/solver/src/router/server.rs`) — its own OS thread + a
-  multi-thread tokio runtime, mirroring `spawn_price_api_thread`. Holds DEX
+  multi-thread tokio runtime, as the price API's `spawn_api_thread` does. Holds DEX
   connections + their latest quotes; merges quotes onto a `watch` channel for the
   matcher; routes handovers back to the right connection by `DexId`. Thin and `Send`;
   a blocked/slow DEX socket can never stall the matcher tick.

@@ -5,7 +5,7 @@
 //!
 //! - the matcher's cost of a book step (its only feed work: noting the
 //!   orders and sending one batch);
-//! - how long a change takes to reach the in-process price API's copy;
+//! - how long a change takes to reach the feed thread's book copy;
 //! - the most order states sent and not yet published (the backlog gauge);
 //! - the process's CPU time and peak memory.
 //!
@@ -359,7 +359,7 @@ async fn run(scenario: &Scenario, secs: u64, binary: Option<&str>) -> Report {
     let cancel = CancellationToken::new();
     let session = session();
     let nonce = session.nonce;
-    source::spawn_feed_thread(
+    source::spawn_feed_thread_with(
         (scenario.hosts != Hosts::None).then(|| source::Sending { endpoints, session }),
         source::Inputs {
             batches,
@@ -384,7 +384,7 @@ async fn run(scenario: &Scenario, secs: u64, binary: Option<&str>) -> Report {
     }
 
     // Markers on the other side of the pair: how long until a step is in
-    // the in-process copy.
+    // the feed thread's copy.
     let marker_volume = |book: &SwapBookSnapshot| -> u64 {
         book.get(&(b, a))
             .map_or(0, |levels| levels.iter().map(|level| level.volume).sum())
@@ -709,7 +709,7 @@ async fn a_writer_that_panics_is_restarted_and_reconnects() {
     let cancel = CancellationToken::new();
     let session = session();
     let nonce = session.nonce;
-    source::spawn_feed_thread(
+    source::spawn_feed_thread_with(
         Some(source::Sending {
             endpoints: vec![endpoint.clone()],
             session,

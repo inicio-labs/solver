@@ -56,8 +56,8 @@ how long a pair's book has had nothing crossing) are taken when the frame is bui
 ## The solver's side
 
 - One thread (`quote-feed`), its own single-thread runtime, lower OS priority, not joined at
-  shutdown. It is the only reader of the matcher's book batches and keeps the copy the in-process
-  price API quotes from, whether or not sending is on.
+  shutdown. It is the only reader of the matcher's book batches and keeps a copy of the book whether
+  or not sending is on.
 - Per endpoint: resolve the name on every attempt (a replaced machine keeps its name), connect within
   3 s, send `Hello` and a snapshot, then a frame per round or a heartbeat each quiet second.
 - A write that makes no progress for 5 s drops the connection; `TCP_USER_TIMEOUT` is 10 s on Linux;
@@ -72,7 +72,7 @@ how long a pair's book has had nothing crossing) are taken when the frame is bui
 
 ```toml
 [quote_feed]
-enabled = true                              # kill switch; off by default
+enabled = true                              # off by default: then nothing serves prices
 endpoints = ["quote-feed.internal:7070"]    # one or two
 network = "testnet"
 ```

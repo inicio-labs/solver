@@ -168,7 +168,7 @@ async fn the_host_answers_only_from_a_synced_feed() {
     let (remembered, _) = watch::channel(Arc::new(RememberedPrices::new()));
     let solver = CancellationToken::new();
     let _stop_solver = solver.clone().drop_guard();
-    source::spawn_feed_thread(
+    source::spawn_feed_thread_with(
         Some(source::Sending {
             endpoints: vec![format!("127.0.0.1:{feed}")],
             session: session(),

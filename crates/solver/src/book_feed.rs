@@ -147,7 +147,7 @@ pub(crate) fn reset_backlog() {
 }
 
 /// Order states sent and not yet applied, read at scrape time: up to one
-/// round's worth (the price API's mirror applies them every 250 ms) while the
+/// round's worth (the quote feed thread applies them every 250 ms) while the
 /// copy keeps up, growing while it falls behind, stalls or has stopped.
 pub(crate) fn backlog() -> u64 {
     // Applied first: it never runs ahead of sent, so the later read of sent

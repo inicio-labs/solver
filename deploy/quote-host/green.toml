@@ -1,0 +1,11 @@
+# Slot green: /etc/quote-api/green.toml (blue: blue.toml).
+network = "testnet"
+
+[feed]
+listen = "0.0.0.0:7071"
+
+[api]
+listen = "0.0.0.0:8081"
+
+[metrics]
+listen = "127.0.0.1:9101"

@@ -1,0 +1,111 @@
+rule_files:
+  - alerts.yml
+evaluation_interval: 15s
+tests:
+  - interval: 15s
+    input_series:
+      - series: 'quote_feed_phase{instance="q1"}'
+        values: '2x4 3x8'
+      - series: 'quote_feed_resyncs_total{instance="q1",reason="mismatch"}'
+        values: '0x4 1x8'
+      - series: 'up{job="quote-api",instance="q1:9100"}'
+        values: '1x4 0x8'
+      # The idle slot is always down.
+      - series: 'up{job="quote-api",instance="q1:9101"}'
+        values: '0x12'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: QuoteHostNotSynced
+        exp_alerts: []
+      - eval_time: 2m15s
+        alertname: QuoteHostNotSynced
+        exp_alerts:
+          - exp_labels: {severity: page, instance: q1}
+            exp_annotations:
+              summary: "quote host q1 has not followed the solver's feed for a minute; quotes answer not_ready"
+      - eval_time: 2m
+        alertname: QuoteHostDigestMismatch
+        exp_alerts:
+          - exp_labels: {severity: page, instance: q1}
+            exp_annotations:
+              summary: "quote host q1: a pair differed from the solver's book (a bug); it resynced"
+      - eval_time: 30s
+        alertname: QuoteHostDown
+        exp_alerts: []
+      - eval_time: 2m15s
+        alertname: QuoteHostDown
+        exp_alerts:
+          - exp_labels: {severity: page, job: quote-api}
+            exp_annotations:
+              summary: "no quote host slot answers its metrics page"
+  - interval: 15s
+    input_series:
+      # Two slots: blue connected, green idle; then both down.
+      - series: 'solver_quote_feed_connected{instance="s1",endpoint="quote:7070"}'
+        values: '1x10 0x12'
+      - series: 'solver_quote_feed_connected{instance="s1",endpoint="quote:7071"}'
+        values: '0x22'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: SolverQuoteFeedDown
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: SolverQuoteFeedDown
+        exp_alerts:
+          - exp_labels: {severity: page, instance: s1}
+            exp_annotations:
+              summary: "solver s1: no quote host connected for 2 minutes"
+  - interval: 15s
+    input_series:
+      # Late frames: 2 s (warn after 5 min), then 4 s (page after 1 min).
+      - series: 'quote_feed_lag_seconds{instance="q1"}'
+        values: '2x24 4x8'
+      # Three restarts in a few minutes: each a new start time.
+      - series: 'quote_process_start_time_seconds{job="quote-api",instance="q1:9100"}'
+        values: '100x4 200x4 300x4 400x20'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: QuoteHostLagging
+        exp_alerts:
+          - exp_labels: {severity: warn, instance: q1}
+            exp_annotations:
+              summary: "quote host q1: frames arrive over a second late"
+      - eval_time: 6m
+        alertname: QuoteHostLagOutage
+        exp_alerts: []
+      - eval_time: 7m30s
+        alertname: QuoteHostLagOutage
+        exp_alerts:
+          - exp_labels: {severity: page, instance: q1}
+            exp_annotations:
+              summary: "quote host q1: frames arrive over 3 s late for a minute; quotes answer not_ready"
+      - eval_time: 4m
+        alertname: QuoteHostRestarting
+        exp_alerts:
+          - exp_labels: {severity: warn, job: quote-api}
+            exp_annotations:
+              summary: "the quote host restarted more than twice in 15 minutes (watchdog or crashes)"
+      # Nothing scraped at all (the machine or its agent is gone).
+      - eval_time: 2m
+        alertname: QuoteHostDown
+        exp_alerts:
+          - exp_labels: {severity: page, job: quote-api}
+            exp_annotations:
+              summary: "no quote host slot answers its metrics page"
+      - eval_time: 2m
+        alertname: SolverDown
+        exp_alerts:
+          - exp_labels: {severity: page, job: solver}
+            exp_annotations:
+              summary: "solver  is not answering its metrics page"
+  - interval: 15s
+    input_series:
+      - series: 'solver_quote_feed_disconnects_total{instance="s1",endpoint="quote:7070",reason="write_failed"}'
+        values: '0x4 1 2 3 4 4x8'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: SolverQuoteFeedStalling
+        exp_alerts:
+          - exp_labels: {severity: warn, instance: s1}
+            exp_annotations:
+              summary: "solver s1: quote feed connections stall or panic (over 3 in an hour)"

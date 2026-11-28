@@ -1,0 +1,103 @@
+# Prometheus alert rules for the quote feed: the quote host (quote-api's
+# /metrics, scraped as job "quote-api", both slots) and the solver's side (the
+# solver's /metrics, job "solver"). docs/quote-host.md, Alerts, says what each
+# means and what to do. Checked with promtool:
+#   promtool check rules alerts.yml && promtool test rules alerts.test.yml
+groups:
+  - name: quote-host
+    rules:
+      - alert: QuoteHostDown
+        # Two slots are scraped and one is stopped: down when no slot answers,
+        # or when nothing is scraped at all (a dead machine or agent).
+        expr: max by (job) (up{job="quote-api"}) == 0 or absent(up{job="quote-api"})
+        for: 1m
+        labels: {severity: page}
+        annotations:
+          summary: "no quote host slot answers its metrics page"
+      - alert: QuoteHostRestarting
+        # A new start time per process start, whatever the counters do.
+        expr: sum by (job) (changes(quote_process_start_time_seconds[15m])) > 2
+        labels: {severity: warn}
+        annotations:
+          summary: "the quote host restarted more than twice in 15 minutes (watchdog or crashes)"
+      - alert: QuoteHostNotSynced
+        expr: quote_feed_phase != 2
+        for: 1m
+        labels: {severity: page}
+        annotations:
+          summary: "quote host {{ $labels.instance }} has not followed the solver's feed for a minute; quotes answer not_ready"
+      - alert: QuoteHostCopyStale
+        expr: quote_feed_has_copy == 1 and quote_feed_copy_age_seconds > 3
+        for: 1m
+        labels: {severity: page}
+        annotations:
+          summary: "quote host {{ $labels.instance }}: no frame confirmed the copy for over 3 s, for a minute"
+      - alert: QuoteHostDigestMismatch
+        # A snapshot that differs counts only as a resync; a batch, both.
+        expr: sum by (instance) (increase(quote_feed_resyncs_total{reason="mismatch"}[10m])) > 0
+        labels: {severity: page}
+        annotations:
+          summary: "quote host {{ $labels.instance }}: a pair differed from the solver's book (a bug); it resynced"
+      - alert: QuoteHostResyncing
+        expr: sum by (instance) (increase(quote_feed_resyncs_total{reason=~"gap|mismatch|bad_frame|silent"}[1h])) > 3
+        labels: {severity: warn}
+        annotations:
+          summary: "quote host {{ $labels.instance }}: more than 3 resyncs in an hour"
+      - alert: QuoteHostOlderSolver
+        expr: increase(quote_feed_refused_total{reason="older_session"}[10m]) > 0
+        labels: {severity: warn}
+        annotations:
+          summary: "quote host {{ $labels.instance }}: an older solver process is still sending its feed"
+      - alert: QuoteHostWrongFeed
+        expr: increase(quote_feed_refused_total{reason=~"network|protocol"}[10m]) > 0
+        labels: {severity: page}
+        annotations:
+          summary: "quote host {{ $labels.instance }}: refused a feed of another network or wire version"
+      - alert: QuoteHostLagging
+        expr: quote_feed_lag_seconds > 1
+        for: 5m
+        labels: {severity: warn}
+        annotations:
+          summary: "quote host {{ $labels.instance }}: frames arrive over a second late"
+      - alert: QuoteHostLagOutage
+        # Over feed.stale_ms (3 s): every quote answers not_ready.
+        expr: quote_feed_lag_seconds > 3
+        for: 1m
+        labels: {severity: page}
+        annotations:
+          summary: "quote host {{ $labels.instance }}: frames arrive over 3 s late for a minute; quotes answer not_ready"
+  - name: solver-quote-feed
+    rules:
+      - alert: SolverDown
+        expr: up{job="solver"} == 0 or absent(up{job="solver"})
+        for: 1m
+        labels: {severity: page}
+        annotations:
+          summary: "solver {{ $labels.instance }} is not answering its metrics page"
+      - alert: SolverQuoteFeedThreadDown
+        expr: solver_quote_feed_up == 0
+        for: 1m
+        labels: {severity: page}
+        annotations:
+          summary: "solver {{ $labels.instance }}: the quote feed thread stopped; its book copy no longer moves"
+      - alert: SolverQuoteFeedDown
+        # Two slots are listed; the idle one refuses connections, so the alert
+        # is on every slot being down.
+        expr: max by (instance) (solver_quote_feed_connected) == 0
+        for: 2m
+        labels: {severity: page}
+        annotations:
+          summary: "solver {{ $labels.instance }}: no quote host connected for 2 minutes"
+      - alert: SolverQuoteFeedStalling
+        # A host that stops reading: write_stalled with small buffers,
+        # write_failed when TCP_USER_TIMEOUT ends it under a write (Linux).
+        expr: sum by (instance) (increase(solver_quote_feed_disconnects_total{reason=~"write_stalled|write_failed|panicked"}[1h])) > 3
+        labels: {severity: warn}
+        annotations:
+          summary: "solver {{ $labels.instance }}: quote feed connections stall or panic (over 3 in an hour)"
+      - alert: SolverPriceMirrorBehind
+        expr: solver_price_mirror_backlog > 10000
+        for: 1m
+        labels: {severity: page}
+        annotations:
+          summary: "solver {{ $labels.instance }}: the feed thread's copy is over 10,000 order states behind the matcher"

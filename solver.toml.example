@@ -173,3 +173,11 @@ max_spread_bps = 50
 # stable_connection_secs = 60        # a connection lasting this long (with a quote) resets the backoff
 # shutdown_timeout_ms = 5000         # the feed's tasks get this long to stop at shutdown
 # log_interval_secs = 10             # repeated feed warnings: at most one line per interval
+
+# Quote feed (docs/quote-feed.md): send the book, prices and settlement times
+# one way to the quote hosts that serve the public price API. Off by default;
+# the solver never reads from a quote host. Unknown keys are an error.
+[quote_feed]
+# enabled = false                     # kill switch: false sends nothing
+# endpoints = ["quote-feed.internal:7070"]   # one or two name:port, resolved on every connect
+# network = "testnet"                 # a quote host refuses a feed for another network

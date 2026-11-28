@@ -193,6 +193,30 @@ impl PriceSnapshot {
         &self.markets
     }
 
+    /// The same markets, shared: the quote feed compares them by pointer.
+    pub(crate) fn markets_arc(&self) -> &Arc<Markets> {
+        &self.markets
+    }
+
+    /// Each subscribed symbol's state, by index.
+    pub(crate) fn symbol_quotes(&self) -> &[SymbolQuote] {
+        &self.quotes
+    }
+
+    /// A snapshot rebuilt from its parts (the quote host's copy). `quotes`
+    /// must hold one state per symbol of `markets`.
+    pub(crate) fn from_parts(
+        markets: Arc<Markets>,
+        quotes: Vec<SymbolQuote>,
+        ttl: Duration,
+    ) -> Option<Self> {
+        (quotes.len() == markets.symbols().len()).then_some(Self {
+            markets,
+            quotes,
+            ttl,
+        })
+    }
+
     /// The clearing TTL.
     pub(crate) fn ttl(&self) -> Duration {
         self.ttl
@@ -385,6 +409,13 @@ impl PriceSnapshot {
     ) -> Self {
         let decimals = decimals.iter().copied().collect();
         Self::build_for_tests(pairs, &[], decimals, ttl, true)
+    }
+
+    /// The same snapshot (same markets) with symbol `index` in `quote`.
+    pub(crate) fn with_quote(&self, index: usize, quote: SymbolQuote) -> Self {
+        let mut snapshot = self.clone();
+        snapshot.quotes[index] = quote;
+        snapshot
     }
 
     /// The same snapshot with one clearing pair's own rules, as its

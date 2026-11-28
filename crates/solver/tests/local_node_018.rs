@@ -727,6 +727,7 @@ async fn the_solver_settles_a_live_at_accept_order_on_node_0_18() -> Result<()> 
                 )],
                 engine,
                 binance: binance.config(),
+                quote_feed: Default::default(),
             };
             let api_key = register_maker(&pg.url, "mm1").await?;
             let factory: Arc<dyn solver::ClientFactory> = Arc::new(NodeClients {

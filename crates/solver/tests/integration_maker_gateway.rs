@@ -330,6 +330,7 @@ impl Scenario {
             )],
             engine,
             binance: binance.config(),
+            quote_feed: Default::default(),
         };
         let api_key = register_maker(&pg.url, "mm1").await?;
         let factory: Arc<dyn solver::ClientFactory> = Arc::new(MockClientFactory {

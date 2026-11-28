@@ -8,11 +8,16 @@
 //! gone, and a check value (digest) for each pair touched. A batch is a state
 //! the matcher really had, never half of one.
 //!
-//! [`BookCopy`] is the receiving side's copy: today the price API's depth
-//! mirror, later the quote host. The matcher keeps one too (without price
-//! levels), so both sides compute the digest with the same code.
+//! [`BookCopy`] is the receiving side's copy: the quote feed's mirror on the
+//! solver ([`crate::quote_feed`]) and the quote host's copy. The matcher keeps
+//! one too (without price levels), so every side computes the digest with the
+//! same code. The copy is keyed by any order ID: the matcher's note IDs, or the
+//! per-session numbers the quote feed sends instead (no note ID leaves the
+//! solver). The digest does not depend on the ID, so all copies agree on it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Debug;
+use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use miden_protocol::note::NoteId;
@@ -25,6 +30,11 @@ use crate::types::TokenId;
 /// A directed pair: what an order offers, what it requests.
 pub(crate) type Pair = (TokenId, TokenId);
 
+/// How an order is named in a copy: a note ID in the matcher, a feed number
+/// on the wire.
+pub(crate) trait OrderId: Copy + Eq + Hash + Debug {}
+impl<I: Copy + Eq + Hash + Debug> OrderId for I {}
+
 /// What clearing reads from a live order: its pair, its price and amounts
 /// (`rate`), its place in the queue at that price, and its smallest fill.
 ///
@@ -32,8 +42,8 @@ pub(crate) type Pair = (TokenId, TokenId);
 /// `(300, 100) == (600, 200)`. The digest hashes the raw amounts; a test that
 /// cares about them compares `rate.requested` and `rate.offered`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct BookEntry {
-    pub(crate) id: NoteId,
+pub(crate) struct BookEntry<I = NoteId> {
+    pub(crate) id: I,
     pub(crate) pair: Pair,
     /// `requested` / `offered`: the order's own amounts; lower is better.
     pub(crate) rate: RateKey,
@@ -53,12 +63,27 @@ impl BookEntry {
             min_fill_step: order.pswap_note().storage().min_fill_step().as_u64(),
         }
     }
+}
+
+impl<I: OrderId> BookEntry<I> {
+    /// The same order under another ID.
+    pub(crate) fn with_id<J>(self, id: J) -> BookEntry<J> {
+        BookEntry {
+            id,
+            pair: self.pair,
+            rate: self.rate,
+            priority: self.priority,
+            min_fill_step: self.min_fill_step,
+        }
+    }
 
     /// The order's share of its pair's digest. Stable across builds: the
     /// first 16 bytes of a blake3 hash over every field's fixed-size bytes
-    /// (note ID, both faucet IDs, then the four numbers little-endian).
-    fn hash(&self) -> u128 {
-        const LEN: usize = 32 + 15 + 15 + 4 * 8;
+    /// (both faucet IDs, then the four numbers little-endian). The ID is left
+    /// out, so a copy keyed by feed numbers has the matcher's digest; the
+    /// priority (an order's place in the queue) keeps two orders apart.
+    pub(crate) fn hash(&self) -> u128 {
+        const LEN: usize = 15 + 15 + 4 * 8;
         let mut bytes = [0u8; LEN];
         let numbers = [
             self.rate.requested,
@@ -66,11 +91,10 @@ impl BookEntry {
             self.priority,
             self.min_fill_step,
         ];
-        bytes[..32].copy_from_slice(&self.id.as_bytes());
-        bytes[32..47].copy_from_slice(&<[u8; 15]>::from(self.pair.0));
-        bytes[47..62].copy_from_slice(&<[u8; 15]>::from(self.pair.1));
+        bytes[..15].copy_from_slice(&<[u8; 15]>::from(self.pair.0));
+        bytes[15..30].copy_from_slice(&<[u8; 15]>::from(self.pair.1));
         for (i, number) in numbers.iter().enumerate() {
-            let at = 62 + 8 * i;
+            let at = 30 + 8 * i;
             bytes[at..at + 8].copy_from_slice(&number.to_le_bytes());
         }
         let hash = blake3::hash(&bytes);
@@ -82,21 +106,30 @@ impl BookEntry {
 
 /// One touched order's state at the end of a step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum OrderState {
+pub(crate) enum OrderState<I = NoteId> {
     /// In the matchable index now, with these fields.
-    Live(BookEntry),
+    Live(BookEntry<I>),
     /// Was in it during the step and is not at its end (filled, picked for
     /// a settlement, cancelled, expired). An order the index never held is
     /// never sent.
-    Gone(NoteId),
+    Gone(I),
 }
 
 /// Everything one finished step changed in the matcher's book.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct BookBatch {
-    pub(crate) orders: Vec<OrderState>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BookBatch<I = NoteId> {
+    pub(crate) orders: Vec<OrderState<I>>,
     /// The digest of every pair the step touched, as the matcher holds it.
     pub(crate) digests: Vec<(Pair, u128)>,
+}
+
+impl<I> Default for BookBatch<I> {
+    fn default() -> Self {
+        Self {
+            orders: Vec::new(),
+            digests: Vec::new(),
+        }
+    }
 }
 
 /// Order states the matcher has sent and the receiving copy has applied
@@ -133,6 +166,7 @@ pub(crate) struct Applied {
     pub(crate) mismatched: usize,
 }
 
+#[cfg(test)]
 impl Applied {
     fn merge(&mut self, other: Applied) {
         self.touched.extend(other.touched);
@@ -143,10 +177,10 @@ impl Applied {
 /// A copy of the matcher's live orders, kept up to date by [`BookBatch`]es:
 /// every live order, each pair's digest, and (when asked for) each pair's
 /// price levels with their total offered volume.
-#[derive(Debug, Default)]
-pub(crate) struct BookCopy {
+#[derive(Debug, Clone)]
+pub(crate) struct BookCopy<I = NoteId> {
     /// Each live order with its hash, so removing it costs no rehash.
-    entries: HashMap<NoteId, (BookEntry, u128)>,
+    entries: HashMap<I, (BookEntry<I>, u128)>,
     /// Each held pair's order count and digest (the wrapping sum of its
     /// orders' hashes); a pair leaves when its last order does.
     pairs: HashMap<Pair, (usize, u128)>,
@@ -158,7 +192,19 @@ pub(crate) struct BookCopy {
     out_of_step: HashSet<Pair>,
 }
 
-impl BookCopy {
+impl<I> Default for BookCopy<I> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            pairs: HashMap::new(),
+            levels: None,
+            applied: 0,
+            out_of_step: HashSet::new(),
+        }
+    }
+}
+
+impl<I: OrderId> BookCopy<I> {
     /// A copy that also keeps price levels, for quoting.
     pub(crate) fn with_levels() -> Self {
         Self {
@@ -167,11 +213,22 @@ impl BookCopy {
         }
     }
 
-    pub(crate) fn get(&self, id: &NoteId) -> Option<&BookEntry> {
+    pub(crate) fn get(&self, id: &I) -> Option<&BookEntry<I>> {
         self.entries.get(id).map(|(entry, _)| entry)
     }
 
-    #[cfg(test)]
+    /// Every live order.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = &BookEntry<I>> {
+        self.entries.values().map(|(entry, _)| entry)
+    }
+
+    /// Every pair holding an order, with its digest.
+    pub(crate) fn digests(&self) -> impl Iterator<Item = (Pair, u128)> + '_ {
+        self.pairs
+            .iter()
+            .map(|(&pair, &(_, digest))| (pair, digest))
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
@@ -182,7 +239,7 @@ impl BookCopy {
     }
 
     /// Hold `entry`, replacing an older one with its ID. The pairs touched.
-    pub(crate) fn insert(&mut self, entry: BookEntry) -> [Option<Pair>; 2] {
+    pub(crate) fn insert(&mut self, entry: BookEntry<I>) -> [Option<Pair>; 2] {
         let old = self.remove(&entry.id);
         let hash = entry.hash();
         let (count, digest) = self.pairs.entry(entry.pair).or_default();
@@ -200,7 +257,7 @@ impl BookCopy {
     }
 
     /// Drop the entry with `id`, if held. Its pair.
-    pub(crate) fn remove(&mut self, id: &NoteId) -> Option<Pair> {
+    pub(crate) fn remove(&mut self, id: &I) -> Option<Pair> {
         let (entry, hash) = self.entries.remove(id)?;
         if let Some((count, digest)) = self.pairs.get_mut(&entry.pair) {
             *count -= 1;
@@ -229,7 +286,7 @@ impl BookCopy {
     /// that the batch changed without giving a digest for, is out of step:
     /// the batch is counted and reported, and the pair logged when it goes
     /// out of step and when it is back.
-    pub(crate) fn apply(&mut self, batch: &BookBatch) -> Applied {
+    pub(crate) fn apply(&mut self, batch: &BookBatch<I>) -> Applied {
         let mut touched = HashSet::new();
         for state in &batch.orders {
             match *state {
@@ -261,7 +318,8 @@ impl BookCopy {
     }
 
     /// Apply every batch already queued.
-    pub(crate) fn drain(&mut self, batches: &mut mpsc::UnboundedReceiver<BookBatch>) -> Applied {
+    #[cfg(test)]
+    pub(crate) fn drain(&mut self, batches: &mut mpsc::UnboundedReceiver<BookBatch<I>>) -> Applied {
         let mut applied = Applied::default();
         while let Ok(batch) = batches.try_recv() {
             applied.merge(self.apply(&batch));

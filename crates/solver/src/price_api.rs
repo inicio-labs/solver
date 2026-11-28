@@ -21,10 +21,10 @@
 //! while younger than the quote TTL. The registered tokens, with their
 //! decimals and tickers, are read from the DB once at startup and kept in
 //! memory, so public traffic never touches PostgreSQL; a registration change
-//! shows after a restart. The book depth for swap quotes comes from
-//! [`mirror_depth`], which this thread runs: the matcher sends one batch of
-//! changed orders per finished step.
-//! The mirror also remembers each pair's last makers' price, which
+//! shows after a restart. The book depth for swap quotes comes from the
+//! quote feed's thread ([`crate::quote_feed::source`]), which keeps a copy of
+//! the matcher's book from its batches of changed orders.
+//! That thread also remembers each pair's last makers' price, which
 //! `/v2/pair-price` uses for a few seconds while the book has nothing
 //! crossing inside the band (a maker re-quoting, or a matched order settling).
 //! `/v2/pairs` lists the configured clearing pairs and their tokens, built
@@ -56,13 +56,12 @@ use serde::Serialize;
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot, watch, Semaphore};
+use tokio::sync::{oneshot, watch, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::timeout::TimeoutLayer;
 
-use crate::book_feed::{BookBatch, BookCopy};
 use crate::clearing::{BatchPrice, OrderSide};
 use crate::db::postgres_models::RegisteredTokenRow;
 use crate::matching::types::{BookLevel, SwapBookSnapshot};
@@ -111,6 +110,36 @@ pub struct PriceApiConfig {
     pub clearing_fee_ppm: u32,
 }
 
+/// The settings that shape answers (not the server's limits): the quote feed
+/// sends them, so a quote host answers with the solver's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnswerTerms {
+    pub vs_currency: String,
+    pub precision: String,
+    pub swap_matching_trigger_ms: u64,
+    pub swap_sync_ms: u64,
+    pub swap_proving_ms: u64,
+    pub swap_block_ms: u64,
+    pub swap_offmarket_tolerance_bps: u64,
+    pub clearing_fee_ppm: u32,
+}
+
+impl PriceApiConfig {
+    /// This configuration's answer terms.
+    pub fn terms(&self) -> AnswerTerms {
+        AnswerTerms {
+            vs_currency: self.vs_currency.clone(),
+            precision: self.precision.clone(),
+            swap_matching_trigger_ms: self.swap_matching_trigger_ms,
+            swap_sync_ms: self.swap_sync_ms,
+            swap_proving_ms: self.swap_proving_ms,
+            swap_block_ms: self.swap_block_ms,
+            swap_offmarket_tolerance_bps: self.swap_offmarket_tolerance_bps,
+            clearing_fee_ppm: self.clearing_fee_ppm,
+        }
+    }
+}
+
 /// Shared (Send+Sync) state — no `!Send` client, so it lives on its own thread.
 #[derive(Clone)]
 pub struct PriceApiState {
@@ -123,10 +152,10 @@ pub struct PriceApiState {
     default_precision: PricePrecision,
     max_batch: usize,
     // ── swap-eta ──
-    /// The matcher's resting levels, from [`mirror_depth`] (read lock-free).
+    /// The matcher's resting levels, from the quote feed's copy (read lock-free).
     book_rx: watch::Receiver<Arc<SwapBookSnapshot>>,
-    /// Each pair's last makers' price, from [`mirror_depth`]; published just
-    /// before the book it was found in.
+    /// Each pair's last makers' price, from the quote feed's copy; published
+    /// just before the book it was found in.
     remembered_rx: watch::Receiver<Arc<RememberedPrices>>,
     /// In-memory settlement-time window from the executor.
     stats_rx: watch::Receiver<Arc<SettlementStats>>,
@@ -143,16 +172,30 @@ pub struct PriceApiState {
 /// next one answers straight away.
 const MAX_WAITERS: usize = 256;
 
+/// The four channels every answer is read from: on the solver, the price
+/// feed, the quote feed's book copy and the executor; on a quote host, its
+/// copy of the feed.
+#[derive(Clone)]
+pub struct QuoteInputs {
+    pub prices: watch::Receiver<Arc<PriceSnapshot>>,
+    pub book: watch::Receiver<Arc<SwapBookSnapshot>>,
+    pub remembered: watch::Receiver<Arc<RememberedPrices>>,
+    pub stats: watch::Receiver<Arc<SettlementStats>>,
+}
+
 impl PriceApiState {
     pub fn new(
         cfg: &PriceApiConfig,
-        prices: watch::Receiver<Arc<PriceSnapshot>>,
+        inputs: QuoteInputs,
         tokens: Vec<RegisteredTokenRow>,
         markets: &MarketPlan,
-        book_rx: watch::Receiver<Arc<SwapBookSnapshot>>,
-        remembered_rx: watch::Receiver<Arc<RememberedPrices>>,
-        stats_rx: watch::Receiver<Arc<SettlementStats>>,
     ) -> Self {
+        let QuoteInputs {
+            prices,
+            book: book_rx,
+            remembered: remembered_rx,
+            stats: stats_rx,
+        } = inputs;
         let tokens = tokens
             .into_iter()
             .filter_map(|row| Some((row.token().ok()?, row)))
@@ -990,52 +1033,6 @@ async fn get_swap_eta_v1(
     })))
 }
 
-/// How often the depth mirror republishes the book for the quote handlers.
-const DEPTH_PUBLISH_INTERVAL: Duration = Duration::from_millis(250);
-
-/// Keep a copy of the matcher's book from its batches ([`crate::book_feed`])
-/// and publish its levels for the quote handlers, at most every
-/// [`DEPTH_PUBLISH_INTERVAL`]. Runs on this thread: the matcher only notes
-/// what its index changed and sends one batch per finished step.
-///
-/// After each round of changes it also walks every pair those changes
-/// touched, both directions, and remembers the makers' price the walk finds
-/// (see [`remember_prices`]); pairs nothing touched cost nothing. The
-/// remembered prices go out just before the book, so a handler that reads
-/// the book first never sees older ones.
-async fn mirror_depth(
-    mut batches: mpsc::UnboundedReceiver<BookBatch>,
-    book_tx: watch::Sender<Arc<SwapBookSnapshot>>,
-    remembered_tx: watch::Sender<Arc<RememberedPrices>>,
-    prices: watch::Receiver<Arc<PriceSnapshot>>,
-    fee_ppm: u32,
-) {
-    let mut copy = BookCopy::with_levels();
-    let mut remembered = RememberedPrices::new();
-    let mut previous = Arc::new(SwapBookSnapshot::default());
-    while let Some(batch) = batches.recv().await {
-        let mut touched = copy.apply(&batch).touched;
-        touched.extend(copy.drain(&mut batches).touched);
-        let book = Arc::new(copy.snapshot());
-        let snapshot = prices.borrow().clone();
-        remember_prices(
-            &mut remembered,
-            &previous,
-            &book,
-            &snapshot,
-            fee_ppm,
-            &touched,
-            tokio::time::Instant::now(),
-        );
-        remembered_tx.send_replace(Arc::new(remembered.clone()));
-        book_tx.send_replace(Arc::clone(&book));
-        // Counted once quotes can see them: the backlog is what they miss.
-        copy.publish_applied();
-        previous = book;
-        tokio::time::sleep(DEPTH_PUBLISH_INTERVAL).await;
-    }
-}
-
 /// For each pair in `touched`, both directions: the reference walk (as
 /// `/v2/pair-price` runs it) on `book`. Found the makers → remember their
 /// price. Nothing found → the clock ([`Remembered::empty_since`]) starts when
@@ -1166,9 +1163,7 @@ pub fn build_app(state: PriceApiState, cfg: &PriceApiConfig) -> Router {
 /// bind/runtime failure) so startup can gate on it like the ingest thread.
 pub fn spawn_price_api_thread(
     cfg: PriceApiConfig,
-    prices: watch::Receiver<Arc<PriceSnapshot>>,
-    feed_rx: mpsc::UnboundedReceiver<BookBatch>,
-    stats_rx: watch::Receiver<Arc<SettlementStats>>,
+    inputs: QuoteInputs,
     tokens: Vec<RegisteredTokenRow>,
     markets: MarketPlan,
     cancel: CancellationToken,
@@ -1191,25 +1186,7 @@ pub fn spawn_price_api_thread(
                 }
             };
             rt.block_on(async move {
-                let (book_tx, book_rx) = watch::channel(Arc::new(SwapBookSnapshot::default()));
-                let (remembered_tx, remembered_rx) =
-                    watch::channel(Arc::new(RememberedPrices::new()));
-                tokio::spawn(mirror_depth(
-                    feed_rx,
-                    book_tx,
-                    remembered_tx,
-                    prices.clone(),
-                    cfg.clearing_fee_ppm,
-                ));
-                let state = PriceApiState::new(
-                    &cfg,
-                    prices,
-                    tokens,
-                    &markets,
-                    book_rx,
-                    remembered_rx,
-                    stats_rx,
-                );
+                let state = PriceApiState::new(&cfg, inputs, tokens, &markets);
                 let app = build_app(state, &cfg);
 
                 let addr: SocketAddr = match format!("{}:{}", cfg.bind, cfg.port).parse() {

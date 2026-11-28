@@ -284,6 +284,11 @@ impl MarketPlan {
         (*asset != self.valuation_quote).then(|| Symbol::of_assets(asset, &self.valuation_quote))
     }
 
+    /// The asset wallet valuations are quoted in.
+    pub(crate) fn valuation_quote(&self) -> &AssetCode {
+        &self.valuation_quote
+    }
+
     /// Every token with a Binance asset code.
     pub(crate) fn tokens(&self) -> impl Iterator<Item = TokenId> + '_ {
         self.assets.keys().copied()
@@ -512,6 +517,15 @@ pub(crate) enum Valuation {
     Market(usize),
 }
 
+/// [`Markets`] as plain data: the symbols in index order, the clearing pairs
+/// and each valued token's symbol (`None`: the valuation quote itself).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MarketsParts {
+    pub(crate) symbols: Vec<Symbol>,
+    pub(crate) pairs: Vec<((TokenId, TokenId), PairSource)>,
+    pub(crate) valuation: Vec<(TokenId, Option<usize>)>,
+}
+
 /// Markets Binance has confirmed: the symbols to subscribe and what each prices.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Markets {
@@ -562,6 +576,59 @@ impl Markets {
 
     pub(crate) fn valuation(&self, token: TokenId) -> Option<Valuation> {
         self.valuation.get(&token).copied()
+    }
+
+    /// The confirmed markets as plain parts, for the quote feed.
+    pub(crate) fn parts(&self) -> MarketsParts {
+        let mut valuation: Vec<_> = self
+            .valuation
+            .iter()
+            .map(|(&token, &valuation)| {
+                let symbol = match valuation {
+                    Valuation::Unit => None,
+                    Valuation::Market(index) => Some(index),
+                };
+                (token, symbol)
+            })
+            .collect();
+        valuation.sort_by_key(|&(token, _)| token);
+        MarketsParts {
+            symbols: self.symbols.clone(),
+            pairs: self
+                .pairs
+                .iter()
+                .map(|(&pair, &source)| (pair, source))
+                .collect(),
+            valuation,
+        }
+    }
+
+    /// Markets from their parts; `None` if a part names a symbol that is not
+    /// listed, or lists one twice.
+    pub(crate) fn from_parts(parts: MarketsParts) -> Option<Self> {
+        let mut markets = Self::default();
+        for symbol in &parts.symbols {
+            if markets.index.contains_key(symbol) {
+                return None;
+            }
+            markets.add_symbol(symbol);
+        }
+        let listed = |index: usize| index < markets.symbols.len();
+        for (pair, source) in parts.pairs {
+            if !listed(source.symbol) {
+                return None;
+            }
+            markets.pairs.insert(pair, source);
+        }
+        for (token, symbol) in parts.valuation {
+            let valuation = match symbol {
+                None => Valuation::Unit,
+                Some(index) if listed(index) => Valuation::Market(index),
+                Some(_) => return None,
+            };
+            markets.valuation.insert(token, valuation);
+        }
+        Some(markets)
     }
 
     #[cfg(test)]

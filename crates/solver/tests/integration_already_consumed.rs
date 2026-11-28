@@ -203,6 +203,7 @@ async fn already_consumed_pswap_is_retired_not_settled() -> Result<()> {
                 )],
                 engine: common::engine_config(),
                 binance: binance.config(),
+                quote_feed: Default::default(),
             };
 
             let cancel = CancellationToken::new();

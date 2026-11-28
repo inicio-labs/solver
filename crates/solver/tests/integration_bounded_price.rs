@@ -198,6 +198,7 @@ async fn a_band_settles_at_the_makers_ask_where_the_mid_never_trades() -> Result
                     pairs: vec![pair],
                     engine: common::engine_config(),
                     binance: binance.config(),
+                    quote_feed: Default::default(),
                 }
             };
 

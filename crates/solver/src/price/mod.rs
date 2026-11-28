@@ -8,8 +8,9 @@ mod precision;
 #[cfg(test)]
 pub(crate) use binance::test_support;
 pub(crate) use binance::{
-    parse_positive_decimal, spawn_price_feed_thread, ClearingMarket, MarketPlan, OrderMarket,
-    PairRules, PriceUnavailable, Valued,
+    parse_positive_decimal, spawn_price_feed_thread, ClearingMarket, MarketPlan, Markets,
+    MarketsParts, OrderMarket, Orientation, PairRules, PairSource, PriceUnavailable, Quote,
+    SymbolQuote, Valued,
 };
 pub use binance::{AssetCode, BinanceConfig, FeedMetrics, MarketError, PriceSnapshot, Symbol};
 pub use precision::PricePrecision;

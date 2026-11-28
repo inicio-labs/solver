@@ -1,0 +1,13 @@
+[package]
+name = "quote-api"
+version = "0.1.0"
+edition = "2021"
+description = "The public price API answered from the solver's quote feed (docs/quote-host.md)"
+
+[dependencies]
+solver = { path = "../solver" }
+anyhow = "1.0"
+tokio = { version = "1.40", features = ["rt", "macros", "signal"] }
+tokio-util = { version = "0.7", default-features = false, features = ["rt"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "json", "ansi", "std"] }

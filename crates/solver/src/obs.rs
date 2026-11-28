@@ -258,6 +258,7 @@ fn append_health_metrics(body: &mut String, last_sync_unix_seconds: u64) {
         );
     }
     crate::quote_feed::source::metrics::render(body);
+    crate::price_api::request_metrics::render("solver_price_api", body);
     let _ = writeln!(
         body,
         "solver_build_info{{version=\"{}\",commit=\"{}\"}} 1",

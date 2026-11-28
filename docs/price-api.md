@@ -358,7 +358,7 @@ balancer](#behind-a-load-balancer) for the settings that go with them.
 | `400` | `bad_faucet_id`: missing or malformed faucet id; `bad_precision`; `batch_too_large`; on the swap endpoints also `bad_request` (the two faucets are equal, or a non-numeric `wait_ms`) and `bad_amount` (missing, zero or non-numeric amount, or too large to price) |
 | `404` | `unknown_faucet`: not registered with the solver |
 | `408` | the request took longer than `price_query_timeout_ms` plus `swap_eta_wait_ms` (empty body); a `/v2/swap-eta` wait that runs out answers `200` |
-| `503` | `no_market`: no Binance market is configured for the token or pair — nothing to wait for; `no_price`: its market has no valid quote right now (none yet, stale on `/v2/pair-price`, or the newest was crossed, too wide or too thin); `stale` (`/v1/price` only): the quote is at least the quote TTL old (use `?allow_stale=true` to override); `not_ready` (`/v2/pairs` and `/readyz`): the solver is still confirming its Binance markets at startup |
+| `503` | `no_market`: no Binance market is configured for the token or pair — nothing to wait for; `no_price`: its market has no valid quote right now (none yet, stale on `/v2/pair-price`, or the newest was crossed, too wide or too thin); `stale` (`/v1/price` only): the quote is at least the quote TTL old (use `?allow_stale=true` to override); `not_ready`: on `/v2/pairs` and `/readyz`, the solver is still confirming its Binance markets at startup; on a quote host ([docs/quote-host.md](quote-host.md)), on **every** endpoint but `/livez`, its copy of the solver's book and prices is not checked and recent (no feed yet, the feed fell behind or stopped). Retry after a second |
 
 Without a price, both swap-eta endpoints still answer `200`: `/v2` with reason
 `no_market` or `no_price`, `/v1` with `null` market fields.
@@ -453,7 +453,9 @@ Balancer -> this API, with the API's port open only to the load balancer:
 
 An ALB sends traffic to every target when all of them fail their health checks
 (it fails open), so `/readyz` only marks the target; it does not stop traffic
-to a single target. During startup, until the markets are confirmed, the quote
-endpoints answer `503 no_market` (and `/v2/swap-eta` `200` with reason
-`no_market`), not `not_ready`; this changes when every endpoint answers
-`not_ready` while the solver is not ready.
+to a single target. During startup, until the markets are confirmed, the
+solver's own quote endpoints answer `503 no_market` (and `/v2/swap-eta` `200`
+with reason `no_market`), not `not_ready`. A quote host answers `not_ready` on
+every endpoint until its copy is synced, and again whenever it is older than
+`feed.stale_ms` (3 s); its `/readyz` fails only after `feed.ready_stale_ms`
+(15 s), so a short gap does not take it out of the target group.

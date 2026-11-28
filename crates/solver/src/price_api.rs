@@ -74,11 +74,11 @@ use crate::swap_eta::{
 };
 use crate::types::TokenId;
 
-/// Knobs for the price-query server (sourced from `EngineConfig` and `BinanceConfig`).
+/// The price-query server's limits (`engine.price_query_*` on the solver,
+/// `[api]` on a quote host). What shapes the answers is [`AnswerTerms`].
 #[derive(Debug, Clone)]
 pub struct PriceApiConfig {
-    pub bind: String,
-    pub port: u16,
+    pub listen: SocketAddr,
     pub max_batch: usize,
     pub timeout_ms: u64,
     /// Worker threads of this API's runtime (`engine.price_query_workers`).
@@ -91,18 +91,23 @@ pub struct PriceApiConfig {
     /// `/v2/swap-eta`: how long a request may wait for liquidity (its
     /// `wait_ms` default and maximum); `0` turns waiting off.
     pub swap_eta_wait_ms: u64,
+}
+
+/// The settings that shape answers (not the server's limits): the quote feed
+/// sends them, so a quote host answers with the solver's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnswerTerms {
     /// The valuation quote asset, as reported in responses (e.g. `"usdt"`).
     pub vs_currency: String,
     /// Default precision (`"full"` or `"0".."18"`); overridable per request.
     pub precision: String,
-    // ── swap-eta terms ──
-    /// Matcher tick interval (ms) — a term of the next-batch ETA.
+    /// Matcher tick interval (ms), a term of the next-batch ETA.
     pub swap_matching_trigger_ms: u64,
-    /// Ingest sync-poll interval (ms) — the pre-matcher delay, a term of the ETA.
+    /// Ingest sync-poll interval (ms), the pre-matcher delay.
     pub swap_sync_ms: u64,
-    /// Estimated proving time (ms) — a term of the ETA.
+    /// Estimated proving time (ms).
     pub swap_proving_ms: u64,
-    /// Estimated block time (ms) — a term of the ETA.
+    /// Estimated block time (ms).
     pub swap_block_ms: u64,
     /// `engine.swap_offmarket_tolerance_bps` (see there).
     pub swap_offmarket_tolerance_bps: u64,
@@ -110,32 +115,89 @@ pub struct PriceApiConfig {
     pub clearing_fee_ppm: u32,
 }
 
-/// The settings that shape answers (not the server's limits): the quote feed
-/// sends them, so a quote host answers with the solver's.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AnswerTerms {
-    pub vs_currency: String,
-    pub precision: String,
-    pub swap_matching_trigger_ms: u64,
-    pub swap_sync_ms: u64,
-    pub swap_proving_ms: u64,
-    pub swap_block_ms: u64,
-    pub swap_offmarket_tolerance_bps: u64,
-    pub clearing_fee_ppm: u32,
+/// What answers are built with besides the book and prices: the registered
+/// tokens, the `/v2/pairs` answer and the answer terms. Fixed for one solver
+/// process: loaded at startup on the solver, sent in each session's `Hello`
+/// to a quote host.
+#[derive(Debug)]
+pub struct QuoteContext {
+    tokens: HashMap<AccountId, RegisteredTokenRow>,
+    pairs: PairsResponse,
+    vs_currency: String,
+    default_precision: PricePrecision,
+    /// Next-batch ETA (secs) = ceil((sync + trigger + proving + block)/1000).
+    swap_eta_secs: u64,
+    verdict_terms: VerdictTerms,
 }
 
-impl PriceApiConfig {
-    /// This configuration's answer terms.
-    pub fn terms(&self) -> AnswerTerms {
-        AnswerTerms {
-            vs_currency: self.vs_currency.clone(),
-            precision: self.precision.clone(),
-            swap_matching_trigger_ms: self.swap_matching_trigger_ms,
-            swap_sync_ms: self.swap_sync_ms,
-            swap_proving_ms: self.swap_proving_ms,
-            swap_block_ms: self.swap_block_ms,
-            swap_offmarket_tolerance_bps: self.swap_offmarket_tolerance_bps,
-            clearing_fee_ppm: self.clearing_fee_ppm,
+impl QuoteContext {
+    pub fn new(terms: &AnswerTerms, tokens: Vec<RegisteredTokenRow>, markets: &MarketPlan) -> Self {
+        let tokens = tokens
+            .into_iter()
+            .filter_map(|row| Some((row.token().ok()?, row)))
+            .collect();
+        let pairs = PairsResponse::new(markets, &tokens);
+        Self {
+            tokens,
+            pairs,
+            vs_currency: terms.vs_currency.clone(),
+            default_precision: PricePrecision::parse(&terms.precision)
+                .unwrap_or(PricePrecision::Full),
+            swap_eta_secs: (terms.swap_sync_ms
+                + terms.swap_matching_trigger_ms
+                + terms.swap_proving_ms
+                + terms.swap_block_ms)
+                .div_ceil(1000),
+            verdict_terms: VerdictTerms {
+                fee_ppm: terms.clearing_fee_ppm,
+                tolerance_bps: terms.swap_offmarket_tolerance_bps,
+            },
+        }
+    }
+
+    /// Before a quote host's first session: nothing registered, no pair.
+    pub fn empty() -> Self {
+        Self {
+            tokens: HashMap::new(),
+            pairs: PairsResponse {
+                tokens: Vec::new(),
+                pairs: Vec::new(),
+            },
+            vs_currency: String::new(),
+            default_precision: PricePrecision::Full,
+            swap_eta_secs: 0,
+            verdict_terms: VerdictTerms {
+                fee_ppm: 0,
+                tolerance_bps: 0,
+            },
+        }
+    }
+}
+
+/// Whether the book and prices behind the answers can be trusted now.
+#[derive(Clone)]
+pub enum Freshness {
+    /// The solver's own copy, always current.
+    Always,
+    /// A quote host's copy of the feed: only while it is checked and recent.
+    Feed(Arc<crate::quote_feed::sync::FeedHealth>),
+}
+
+impl Freshness {
+    /// Quotes may be answered.
+    fn fresh(&self) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Feed(health) => health.fresh(),
+        }
+    }
+
+    /// For a load balancer: not stale for long (a short gap is answered
+    /// `not_ready` by the handlers without taking the host out).
+    fn ready(&self) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Feed(health) => health.ready(),
         }
     }
 }
@@ -144,12 +206,8 @@ impl PriceApiConfig {
 #[derive(Clone)]
 pub struct PriceApiState {
     prices: watch::Receiver<Arc<PriceSnapshot>>,
-    /// The registered tokens, loaded once at startup.
-    tokens: Arc<HashMap<AccountId, RegisteredTokenRow>>,
-    /// The `/v2/pairs` answer, built once at startup.
-    pairs: Arc<PairsResponse>,
-    vs_currency: String,
-    default_precision: PricePrecision,
+    context: watch::Receiver<Arc<QuoteContext>>,
+    freshness: Freshness,
     max_batch: usize,
     // ── swap-eta ──
     /// The matcher's resting levels, from the quote feed's copy (read lock-free).
@@ -159,9 +217,6 @@ pub struct PriceApiState {
     remembered_rx: watch::Receiver<Arc<RememberedPrices>>,
     /// In-memory settlement-time window from the executor.
     stats_rx: watch::Receiver<Arc<SettlementStats>>,
-    /// Next-batch ETA (secs) = ceil((sync + trigger + proving + block)/1000).
-    swap_eta_secs: u64,
-    verdict_terms: VerdictTerms,
     /// `/v2/swap-eta` liquidity wait: default and maximum.
     swap_eta_wait: Duration,
     /// Places for requests waiting for liquidity ([`MAX_WAITERS`]).
@@ -184,45 +239,50 @@ pub struct QuoteInputs {
 }
 
 impl PriceApiState {
+    /// The solver's in-process API: its own tokens, markets and terms.
     pub fn new(
         cfg: &PriceApiConfig,
+        terms: &AnswerTerms,
         inputs: QuoteInputs,
         tokens: Vec<RegisteredTokenRow>,
         markets: &MarketPlan,
     ) -> Self {
-        let QuoteInputs {
-            prices,
-            book: book_rx,
-            remembered: remembered_rx,
-            stats: stats_rx,
-        } = inputs;
-        let tokens = tokens
-            .into_iter()
-            .filter_map(|row| Some((row.token().ok()?, row)))
-            .collect();
-        let pairs = PairsResponse::new(markets, &tokens);
+        let context = QuoteContext::new(terms, tokens, markets);
+        // The receiver keeps the value after its sender drops.
+        let (_, context) = watch::channel(Arc::new(context));
+        Self::with_context(cfg, inputs, context, Freshness::Always)
+    }
+
+    /// Answers from `inputs` with the context and freshness given.
+    pub fn with_context(
+        cfg: &PriceApiConfig,
+        inputs: QuoteInputs,
+        context: watch::Receiver<Arc<QuoteContext>>,
+        freshness: Freshness,
+    ) -> Self {
         Self {
-            prices,
-            tokens: Arc::new(tokens),
-            pairs: Arc::new(pairs),
-            vs_currency: cfg.vs_currency.clone(),
-            default_precision: PricePrecision::parse(&cfg.precision)
-                .unwrap_or(PricePrecision::Full),
+            prices: inputs.prices,
+            context,
+            freshness,
             max_batch: cfg.max_batch,
-            book_rx,
-            remembered_rx,
-            stats_rx,
-            swap_eta_secs: (cfg.swap_sync_ms
-                + cfg.swap_matching_trigger_ms
-                + cfg.swap_proving_ms
-                + cfg.swap_block_ms)
-                .div_ceil(1000),
-            verdict_terms: VerdictTerms {
-                fee_ppm: cfg.clearing_fee_ppm,
-                tolerance_bps: cfg.swap_offmarket_tolerance_bps,
-            },
+            book_rx: inputs.book,
+            remembered_rx: inputs.remembered,
+            stats_rx: inputs.stats,
             swap_eta_wait: Duration::from_millis(cfg.swap_eta_wait_ms),
             waiters: Arc::new(Semaphore::new(MAX_WAITERS)),
+        }
+    }
+
+    fn context(&self) -> Arc<QuoteContext> {
+        self.context.borrow().clone()
+    }
+
+    /// `503 not_ready` unless the book and prices are fresh.
+    fn check_fresh(&self) -> Result<(), ApiError> {
+        if self.freshness.fresh() {
+            Ok(())
+        } else {
+            Err(ApiError::NotReady)
         }
     }
 }
@@ -289,7 +349,9 @@ impl IntoResponse for ApiError {
             ApiError::NotReady => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "not_ready",
-                "the solver is still confirming its Binance markets".into(),
+                "quotes are not ready: the solver is starting, or this host's copy of its book \
+                 and prices is not recent; retry in a second"
+                    .into(),
             ),
             ApiError::Stale(as_of) => (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -303,7 +365,20 @@ impl IntoResponse for ApiError {
                 format!("at most {max} ids per request"),
             ),
         };
-        (status, Json(json!({ "error": code, "message": message }))).into_response()
+        // An error describes this moment: no cache may keep it.
+        let mut response = (
+            status,
+            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+            Json(json!({ "error": code, "message": message })),
+        )
+            .into_response();
+        if code == "not_ready" {
+            NOT_READY.fetch_add(1, Ordering::Relaxed);
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        }
+        response
     }
 }
 
@@ -338,14 +413,14 @@ fn precision_label(p: PricePrecision) -> String {
 }
 
 fn resolve_precision(
-    state: &PriceApiState,
+    context: &QuoteContext,
     q: &HashMap<String, String>,
 ) -> Result<PricePrecision, ApiError> {
     match q.get("precision") {
         Some(p) => PricePrecision::parse(p).ok_or_else(|| {
             ApiError::BadPrecision(format!("must be \"full\" or 0..=18, got {p:?}"))
         }),
-        None => Ok(state.default_precision),
+        None => Ok(context.default_precision),
     }
 }
 
@@ -359,7 +434,7 @@ fn wants_stale(q: &HashMap<String, String>) -> bool {
 /// `NoPrice` when its market has no valid quote; `Stale` when its quote is at
 /// least the TTL old and the caller did not allow that.
 fn quote_from_row(
-    state: &PriceApiState,
+    context: &QuoteContext,
     snapshot: &PriceSnapshot,
     account_id: AccountId,
     row: &RegisteredTokenRow,
@@ -385,7 +460,7 @@ fn quote_from_row(
     Ok(PriceResponse {
         faucet_id: account_id.to_hex(),
         ticker: row.ticker.clone(),
-        vs_currency: state.vs_currency.clone(),
+        vs_currency: context.vs_currency.clone(),
         price: precision.format(price),
         precision: precision_label(precision),
         decimals,
@@ -403,16 +478,18 @@ async fn get_price(
     Path(faucet_id): Path<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Json<PriceResponse>, ApiError> {
-    let precision = resolve_precision(&state, &q)?;
+    state.check_fresh()?;
+    let context = state.context();
+    let precision = resolve_precision(&context, &q)?;
     let account_id = AccountId::from_hex(&faucet_id)
         .map_err(|error| ApiError::BadFaucetId(error.to_string()))?;
-    let row = state
+    let row = context
         .tokens
         .get(&account_id)
         .ok_or(ApiError::UnknownFaucet)?;
     let snapshot = state.prices.borrow().clone();
     Ok(Json(quote_from_row(
-        &state,
+        &context,
         &snapshot,
         account_id,
         row,
@@ -435,10 +512,12 @@ async fn get_prices(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
+    state.check_fresh()?;
     if ids.len() > state.max_batch {
         return Err(ApiError::BatchTooLarge(state.max_batch));
     }
-    let precision = resolve_precision(&state, &q)?;
+    let context = state.context();
+    let precision = resolve_precision(&context, &q)?;
     let allow_stale = wants_stale(&q);
     let accounts: Vec<_> = ids
         .into_iter()
@@ -447,10 +526,11 @@ async fn get_prices(
     let snapshot = state.prices.borrow().clone();
     let mut out = HashMap::new();
     for account_id in accounts {
-        let Some(row) = state.tokens.get(&account_id) else {
+        let Some(row) = context.tokens.get(&account_id) else {
             continue;
         };
-        if let Ok(resp) = quote_from_row(&state, &snapshot, account_id, row, precision, allow_stale)
+        if let Ok(resp) =
+            quote_from_row(&context, &snapshot, account_id, row, precision, allow_stale)
         {
             out.insert(resp.faucet_id.clone(), resp);
         }
@@ -462,13 +542,13 @@ async fn get_prices(
 
 /// Response for `GET /v2/pairs`: the tokens the solver swaps, each once, and
 /// the pairs between them. Field meanings: docs/price-api.md.
-#[derive(Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 struct PairsResponse {
     tokens: Vec<PairToken>,
     pairs: Vec<Pair>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PairToken {
     faucet_id: String,
@@ -477,7 +557,7 @@ struct PairToken {
     binance_asset: String,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Pair {
     name: String,
@@ -619,11 +699,11 @@ fn pair_ids(q: &HashMap<String, String>) -> Result<(AccountId, AccountId), ApiEr
 
 /// Both tokens' on-chain decimals; `404` unless both are registered.
 fn registered_decimals(
-    state: &PriceApiState,
+    context: &QuoteContext,
     a: AccountId,
     b: AccountId,
 ) -> Result<(Option<u8>, Option<u8>), ApiError> {
-    match (state.tokens.get(&a), state.tokens.get(&b)) {
+    match (context.tokens.get(&a), context.tokens.get(&b)) {
         (Some(row_a), Some(row_b)) => Ok((row_a.token_decimals(), row_b.token_decimals())),
         _ => Err(ApiError::UnknownFaucet),
     }
@@ -634,6 +714,7 @@ fn registered_decimals(
 /// confirmed the markets at startup it answers `503 not_ready`, so a list a
 /// failing startup would reject is never served or cached.
 async fn get_pairs(State(state): State<PriceApiState>) -> Result<impl IntoResponse, ApiError> {
+    state.check_fresh()?;
     if !markets_confirmed(&state) {
         return Err(ApiError::NotReady);
     }
@@ -642,7 +723,7 @@ async fn get_pairs(State(state): State<PriceApiState>) -> Result<impl IntoRespon
             header::CACHE_CONTROL,
             HeaderValue::from_static("public, max-age=300"),
         )],
-        Json(PairsResponse::clone(&state.pairs)),
+        Json(PairsResponse::clone(&state.context().pairs)),
     ))
 }
 
@@ -650,7 +731,7 @@ async fn get_pairs(State(state): State<PriceApiState>) -> Result<impl IntoRespon
 /// no pair is configured, so there is nothing to confirm). Until then
 /// `/v2/pairs` and `/readyz` answer `503 not_ready`.
 fn markets_confirmed(state: &PriceApiState) -> bool {
-    state.pairs.pairs.is_empty()
+    state.context().pairs.pairs.is_empty()
         || state
             .prices
             .borrow()
@@ -671,7 +752,7 @@ async fn get_livez() -> impl IntoResponse {
 /// `GET /readyz`: quotes can be served (the markets are confirmed), else
 /// `503 not_ready`. For a load balancer's health check.
 async fn get_readyz(State(state): State<PriceApiState>) -> impl IntoResponse {
-    no_store(if markets_confirmed(&state) {
+    no_store(if markets_confirmed(&state) && state.freshness.ready() {
         Ok("ready")
     } else {
         Err(ApiError::NotReady)
@@ -747,12 +828,15 @@ async fn get_pair_price(
     State(state): State<PriceApiState>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Json<PairPriceResponse>, ApiError> {
+    state.check_fresh()?;
     let (a, b) = pair_ids(&q)?;
+    // One context for the whole answer.
+    let context = state.context();
     // 404 unless both are registered; the decimals come with the market.
-    registered_decimals(&state, a, b)?;
+    registered_decimals(&context, a, b)?;
     let now = Instant::now();
     let market = state.prices.borrow().order_market(a, b, now)?;
-    let fee_ppm = state.verdict_terms.fee_ppm;
+    let fee_ppm = context.verdict_terms.fee_ppm;
     // The book first: the remembered prices are published before it, so
     // they are at least as new.
     let book = state.book_rx.borrow().clone();
@@ -795,6 +879,7 @@ async fn get_swap_eta(
     State(state): State<PriceApiState>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<impl IntoResponse, ApiError> {
+    state.check_fresh()?;
     let (a, b) = pair_ids(&q)?;
     let order = ProposedOrder {
         offered: required_amount(&q, "offered_amount")?,
@@ -811,7 +896,7 @@ async fn get_swap_eta(
             .min(state.swap_eta_wait),
         };
     // 404 unless both are registered.
-    registered_decimals(&state, a, b)?;
+    registered_decimals(&state.context(), a, b)?;
 
     // Mark the current book seen before the first check: a change between a
     // check and the wait still wakes the request.
@@ -851,9 +936,12 @@ fn swap_eta_answer(
     b: AccountId,
     order: ProposedOrder,
 ) -> Result<(SwapEtaResponse, bool), ApiError> {
+    // Checked again on each re-check of a waiting request.
+    state.check_fresh()?;
     // One price snapshot, one book snapshot, one clock reading.
     let book = state.book_rx.borrow().clone();
-    let terms = state.verdict_terms;
+    let context = state.context();
+    let terms = context.verdict_terms;
     let market = state.prices.borrow().order_market(a, b, Instant::now());
     let (verdict, market_price, expected, fill, unpriced) = match market {
         Ok(market) => {
@@ -929,7 +1017,7 @@ fn swap_eta_answer(
         estimated_seconds: (settlements_running
             && band == Some(PriceBand::AtMarket)
             && status != FillStatus::None)
-            .then_some(state.swap_eta_secs),
+            .then_some(context.swap_eta_secs),
         median24h_seconds,
     };
     // Only a liquidity shortfall waits: anything else answers as today.
@@ -987,10 +1075,13 @@ async fn get_swap_eta_v1(
     State(state): State<PriceApiState>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<impl IntoResponse, ApiError> {
+    state.check_fresh()?;
     let (a, b) = pair_ids(&q)?;
     let offered_amount = required_amount(&q, "offered_amount")?;
     let requested_amount = required_amount(&q, "requested_amount")?;
-    let (d_a, d_b) = registered_decimals(&state, a, b)?;
+    // One context for the whole answer.
+    let context = state.context();
+    let (d_a, d_b) = registered_decimals(&context, a, b)?;
 
     // Book check — the incoming order (offer A, request B) crosses against the
     // top of the OPPOSITE pair (offer B, request A).
@@ -1000,7 +1091,7 @@ async fn get_swap_eta_v1(
         .get(&(b, a))
         .and_then(|levels| levels.first().copied());
     let can_fill = eval_can_fill(offered_amount, requested_amount, best);
-    let estimated_seconds = can_fill.then_some(state.swap_eta_secs);
+    let estimated_seconds = can_fill.then_some(context.swap_eta_secs);
 
     // Market check (advisory; independent of the book): the clearing pair's
     // Binance mid under the same freshness rule the matcher uses.
@@ -1012,7 +1103,7 @@ async fn get_swap_eta_v1(
         requested_amount,
         d_b,
         market,
-        state.verdict_terms.tolerance_bps,
+        context.verdict_terms.tolerance_bps,
     );
 
     // Median — same direction (A → B) the note settles as; purely in-memory.
@@ -1153,9 +1244,98 @@ pub fn build_app(state: PriceApiState, cfg: &PriceApiConfig) -> Router {
             Duration::from_millis(cfg.timeout_ms.saturating_add(cfg.swap_eta_wait_ms)),
         ))
         .layer(DefaultBodyLimit::max(4 * 1024))
+        // Counted around the timeout, so a timed-out request counts too.
+        .layer(axum::middleware::from_fn(count_request))
         // CORS is outermost: it answers preflight + tags every response
         // (including timeouts).
         .layer(cors)
+}
+
+/// Count the request by route and status, and time it.
+async fn count_request(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let route = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map(|path| path.as_str().to_owned());
+    let started = Instant::now();
+    let response = next.run(request).await;
+    request_metrics::record(
+        route.as_deref().unwrap_or("other"),
+        response.status().as_u16(),
+        started.elapsed(),
+    );
+    response
+}
+
+/// Requests answered, by route and status, and how long they took (long
+/// polls included), for the solver's and the quote host's metrics pages.
+pub mod request_metrics {
+    use std::collections::BTreeMap;
+    use std::fmt::Write;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    /// Upper bounds of the duration buckets, in seconds.
+    const BUCKETS: [f64; 11] = [
+        0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+    ];
+
+    #[derive(Default)]
+    struct Route {
+        codes: BTreeMap<u16, u64>,
+        buckets: [u64; BUCKETS.len()],
+        count: u64,
+        sum: f64,
+    }
+
+    static ROUTES: Mutex<BTreeMap<String, Route>> = Mutex::new(BTreeMap::new());
+
+    pub(super) fn record(route: &str, code: u16, took: Duration) {
+        let mut routes = ROUTES.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = match routes.get_mut(route) {
+            Some(entry) => entry,
+            None => routes.entry(route.to_owned()).or_default(),
+        };
+        *entry.codes.entry(code).or_default() += 1;
+        let seconds = took.as_secs_f64();
+        for (bucket, bound) in entry.buckets.iter_mut().zip(BUCKETS) {
+            if seconds <= bound {
+                *bucket += 1;
+            }
+        }
+        entry.count += 1;
+        entry.sum += seconds;
+    }
+
+    /// Append `<prefix>_requests_total{route,code}` and
+    /// `<prefix>_request_duration_seconds{route}` to a metrics page.
+    pub fn render(prefix: &str, body: &mut String) {
+        let routes = ROUTES.lock().unwrap_or_else(|e| e.into_inner());
+        for (route, stats) in routes.iter() {
+            for (code, count) in &stats.codes {
+                let _ = writeln!(
+                    body,
+                    "{prefix}_requests_total{{route=\"{route}\",code=\"{code}\"}} {count}"
+                );
+            }
+        }
+        for (route, stats) in routes.iter() {
+            for (bucket, bound) in stats.buckets.iter().zip(BUCKETS) {
+                let _ = writeln!(
+                    body,
+                    "{prefix}_request_duration_seconds_bucket{{route=\"{route}\",le=\"{bound}\"}} {bucket}"
+                );
+            }
+            let _ = writeln!(
+                body,
+                "{prefix}_request_duration_seconds_bucket{{route=\"{route}\",le=\"+Inf\"}} {count}\n\
+                 {prefix}_request_duration_seconds_sum{{route=\"{route}\"}} {sum}\n\
+                 {prefix}_request_duration_seconds_count{{route=\"{route}\"}} {count}",
+                count = stats.count,
+                sum = stats.sum,
+            );
+        }
+    }
 }
 
 /// Spawn the price-query server on its OWN OS thread + multi-thread runtime.
@@ -1163,9 +1343,21 @@ pub fn build_app(state: PriceApiState, cfg: &PriceApiConfig) -> Router {
 /// bind/runtime failure) so startup can gate on it like the ingest thread.
 pub fn spawn_price_api_thread(
     cfg: PriceApiConfig,
+    terms: &AnswerTerms,
     inputs: QuoteInputs,
     tokens: Vec<RegisteredTokenRow>,
     markets: MarketPlan,
+    cancel: CancellationToken,
+) -> Result<(thread::JoinHandle<()>, oneshot::Receiver<Result<()>>)> {
+    let state = PriceApiState::new(&cfg, terms, inputs, tokens, &markets);
+    spawn_api_thread(cfg, state, cancel)
+}
+
+/// Serve `state` on `cfg`'s address from the API's own OS thread and
+/// runtime, as [`spawn_price_api_thread`] does (the quote host's entry).
+pub fn spawn_api_thread(
+    cfg: PriceApiConfig,
+    state: PriceApiState,
     cancel: CancellationToken,
 ) -> Result<(thread::JoinHandle<()>, oneshot::Receiver<Result<()>>)> {
     let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
@@ -1186,16 +1378,18 @@ pub fn spawn_price_api_thread(
                 }
             };
             rt.block_on(async move {
-                let state = PriceApiState::new(&cfg, inputs, tokens, &markets);
+                // A pulse from the runtime's workers, for a watchdog: they
+                // still run tasks, whatever the public listener is doing.
+                tokio::spawn(async {
+                    let mut tick = tokio::time::interval(Duration::from_secs(1));
+                    loop {
+                        tick.tick().await;
+                        API_PULSE.store(pulse_now(), Ordering::Relaxed);
+                    }
+                });
                 let app = build_app(state, &cfg);
 
-                let addr: SocketAddr = match format!("{}:{}", cfg.bind, cfg.port).parse() {
-                    Ok(a) => a,
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(anyhow!("price-api bind address: {e}")));
-                        return;
-                    }
-                };
+                let addr = cfg.listen;
                 let listener = match tokio::net::TcpListener::bind(addr).await {
                     Ok(l) => l,
                     Err(e) => {
@@ -1251,11 +1445,34 @@ const FD_RESERVE: u64 = 256;
 /// (out of file descriptors, for example), as axum::serve does.
 const ACCEPT_ERROR_PAUSE: Duration = Duration::from_secs(1);
 
+/// When the API runtime last ran its pulse task, in ms after [`PULSE_BASE`].
+static API_PULSE: AtomicU64 = AtomicU64::new(0);
+static PULSE_BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+fn pulse_now() -> u64 {
+    let base = *PULSE_BASE.get_or_init(Instant::now);
+    u64::try_from(base.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The API runtime ran a task within `within` (its workers are not stuck).
+pub fn runtime_alive_within(within: Duration) -> bool {
+    let pulse = API_PULSE.load(Ordering::Relaxed);
+    pulse != 0 && Duration::from_millis(pulse_now().saturating_sub(pulse)) <= within
+}
+
 /// Connections the API holds open now, connections closed at accept because
 /// the cap was reached, and the cap in force (after [`cap_for_open_file_limit`]).
 static OPEN_CONNECTIONS: AtomicU64 = AtomicU64::new(0);
 static REFUSED_CONNECTIONS: AtomicU64 = AtomicU64::new(0);
 static MAX_CONNECTIONS: AtomicU64 = AtomicU64::new(0);
+
+/// `not_ready` answers given since start.
+static NOT_READY: AtomicU64 = AtomicU64::new(0);
+
+/// `not_ready` answers given since start, for `/metrics`.
+pub(crate) fn not_ready_count() -> u64 {
+    NOT_READY.load(Ordering::Relaxed)
+}
 
 /// `(open, refused since start, cap in force)` connections, for `/metrics`.
 pub(crate) fn connection_counts() -> (u64, u64, u64) {

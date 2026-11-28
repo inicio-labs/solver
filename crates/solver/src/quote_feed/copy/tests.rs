@@ -151,7 +151,7 @@ fn frames_out_of_place_are_refused() {
         })),
     };
     let mut copy = builder.add(&empty_end).unwrap().unwrap();
-    assert_eq!(copy.apply(&beat, arrival()), Ok(()));
+    assert_eq!(copy.apply(&beat, arrival()), Ok(Changed::default()));
     let late_beat = proto::Frame {
         kind: Some(Kind::Heartbeat(proto::Heartbeat { seq: 9, sent_ms: 0 })),
     };
@@ -198,6 +198,10 @@ fn a_batch_must_give_a_digest_for_each_pair_it_changes() {
         Err(CopyError::Mismatch)
     );
     let right = wire::digest_to_wire(pair(), entry(1).hash());
-    assert_eq!(copy.apply(&batch(vec![right]), arrival()), Ok(()));
+    assert_eq!(
+        copy.apply(&batch(vec![right]), arrival())
+            .map(|changed| changed.book),
+        Ok(true)
+    );
     assert_eq!((copy.seq(), copy.orders()), (4, 1));
 }

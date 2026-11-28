@@ -494,28 +494,26 @@ pub async fn start(
     // 12b. PRICE-QUERY API THREAD (public, read-only): its own OS thread +
     //      multi-thread runtime so wallet traffic can't starve settlement. Serves
     //      from memory only; never touches a `!Send` client.
-    let price_api_cfg = crate::price_api::PriceApiConfig {
-        bind: config.engine.price_query_bind.clone(),
-        port: config.engine.price_query_port,
-        max_batch: config.engine.price_query_max_batch,
-        timeout_ms: config.engine.price_query_timeout_ms,
-        workers: config.engine.price_query_workers,
-        max_connections: config.engine.price_query_max_connections,
-        header_timeout_ms: config.engine.price_query_header_timeout_ms,
-        swap_eta_wait_ms: config.engine.swap_eta_wait_ms,
-        vs_currency: config
-            .binance
-            .valuation_quote_asset
-            .to_string()
-            .to_ascii_lowercase(),
-        precision: config.engine.price_precision.clone(),
-        swap_matching_trigger_ms: config.engine.pulse_interval_ms,
-        swap_sync_ms: config.engine.fetch_interval_ms,
-        swap_proving_ms: config.engine.swap_proving_estimate_ms,
-        swap_block_ms: config.engine.swap_block_time_ms,
-        swap_offmarket_tolerance_bps: config.engine.swap_offmarket_tolerance_bps,
-        clearing_fee_ppm: config.engine.clearing_fee_ppm,
+    let listen = format!(
+        "{}:{}",
+        config.engine.price_query_bind, config.engine.price_query_port
+    );
+    let price_api_cfg = match listen.parse() {
+        Ok(listen) => crate::price_api::PriceApiConfig {
+            listen,
+            max_batch: config.engine.price_query_max_batch,
+            timeout_ms: config.engine.price_query_timeout_ms,
+            workers: config.engine.price_query_workers,
+            max_connections: config.engine.price_query_max_connections,
+            header_timeout_ms: config.engine.price_query_header_timeout_ms,
+            swap_eta_wait_ms: config.engine.swap_eta_wait_ms,
+        },
+        Err(error) => {
+            let error = anyhow!("price-api listen address {listen}: {error}");
+            return Err(abort_startup(&cancel, threads, error).await);
+        }
     };
+    let terms = answer_terms(&config);
     // The registered tokens, with the decimals and tickers ingest startup has
     // just recorded: the price API keeps them in memory, so public traffic
     // never reads PostgreSQL. A registration change shows after a restart.
@@ -549,7 +547,7 @@ pub async fn start(
                 context: crate::quote_feed::wire::Context {
                     tokens: tokens.clone(),
                     plan: market_plan.clone(),
-                    terms: price_api_cfg.terms(),
+                    terms: terms.clone(),
                 },
             },
         });
@@ -574,6 +572,7 @@ pub async fn start(
 
     let spawned = crate::price_api::spawn_price_api_thread(
         price_api_cfg,
+        &terms,
         crate::price_api::QuoteInputs {
             prices: channels.prices_rx,
             book: book_rx,
@@ -761,4 +760,23 @@ pub async fn start(
         return Err(CriticalWorkerStopped.into());
     }
     Ok(())
+}
+
+/// The settings that shape quotes, sent to quote hosts in each `Hello` and
+/// used by the in-process price API.
+fn answer_terms(config: &SolverConfig) -> crate::price_api::AnswerTerms {
+    crate::price_api::AnswerTerms {
+        vs_currency: config
+            .binance
+            .valuation_quote_asset
+            .to_string()
+            .to_ascii_lowercase(),
+        precision: config.engine.price_precision.clone(),
+        swap_matching_trigger_ms: config.engine.pulse_interval_ms,
+        swap_sync_ms: config.engine.fetch_interval_ms,
+        swap_proving_ms: config.engine.swap_proving_estimate_ms,
+        swap_block_ms: config.engine.swap_block_time_ms,
+        swap_offmarket_tolerance_bps: config.engine.swap_offmarket_tolerance_bps,
+        clearing_fee_ppm: config.engine.clearing_fee_ppm,
+    }
 }

@@ -4537,6 +4537,8 @@ name = "quote-api"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "reqwest",
+ "serde_json",
  "solver",
  "tokio",
  "tokio-util",

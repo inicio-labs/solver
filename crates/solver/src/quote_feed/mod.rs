@@ -25,3 +25,6 @@ pub mod proto {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod gate;

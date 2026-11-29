@@ -1,6 +1,6 @@
 //! The bounded clearing price walk (ADR 0007), shared by the matcher, which
-//! walks its orders with self-trade prevention, and the price API, which
-//! walks its mirror of the book's levels.
+//! walks its orders, and the price API, which walks its mirror of the book's
+//! levels. Neither looks at makers.
 //!
 //! Inside a band around the mid, the price that trades the most volume, and
 //! among those the one closest to the mid. The walk pairs sells, cheapest

@@ -328,7 +328,7 @@ pub enum CommandResult {
     Applied { cutoff: u64, settling: u64 },
     /// Targeted cancel applied; `settling` as for [`CommandResult::Applied`].
     Stopped { settling: u64 },
-    /// A submit refused, with self-trade prevention at submit on (ADR 0009):
+    /// A submit refused by self-trade prevention at submit (ADR 0009):
     /// more than [`MAX_NEWER_LINEAGES`](crate::db::maker_db::MAX_NEWER_LINEAGES)
     /// of the maker's orders on the pair have a higher seq. Nothing was
     /// claimed; the gateway answers `FAILED_PRECONDITION`.

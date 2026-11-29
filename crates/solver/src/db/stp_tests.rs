@@ -565,7 +565,7 @@ fn a_cancelled_settlement_result_says_why() -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// The check at submit (ADR 0009): intake rounds with the switch on.
+// The check at submit (ADR 0009): intake rounds that claim submits.
 
 use super::maker_db::{AcceptGate, StpCancel};
 use crate::gateway::intake::{intake_round_tx, IntakeRound};

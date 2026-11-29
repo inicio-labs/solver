@@ -220,7 +220,7 @@ Both must survive restarts, so store them before you send.
 - Gaps are fine, and the order in which commands reach us doesn't matter.
 - Don't give each process its own block of numbers. If process B sends `CancelAll` with sequence 2001, every later submit from process A using 1000–1999 is cancelled on arrival.
 - A submit whose sequence is already below a cutoff in its scope still gets `accepted`, but it never goes live and no event follows. It still cancels your older crossing orders ([self-trade prevention](#12-self-trade-prevention)).
-- With self-trade prevention at submit on, the sequence also decides which of two crossing orders of yours is cancelled: the lower one. A counter that goes backwards makes your new crossing orders lose to your own old ones, and a submit with more than 1,000 of your orders on its pair above its sequence is refused with `FAILED_PRECONDITION` ([section 14](#14-errors-and-what-to-do)).
+- The sequence also decides which of two crossing orders of yours [self-trade prevention](#12-self-trade-prevention) cancels: the lower one. A counter that goes backwards makes your new crossing orders lose to your own old ones, and a submit with more than 1,000 of your orders on its pair above its sequence is refused with `FAILED_PRECONDITION` ([section 14](#14-errors-and-what-to-do)).
 
 **What counts as the same command.** A retry must match the stored command exactly:
 

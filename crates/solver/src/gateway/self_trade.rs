@@ -74,8 +74,9 @@ pub struct Decision {
 ///
 /// For each claimed submit E and each crossing lineage C of its maker:
 /// whichever has the lower seq is cancelled, if it is open. Two lineages
-/// both in `known` are never compared: an earlier round decided them, or
-/// the switch was off then. Seqs are unique per maker, so the two never tie.
+/// both in `known` are never compared: an earlier round decided them, or a
+/// build without the check claimed them. Seqs are unique per maker, so the
+/// two never tie.
 pub fn decide(claimed: &[Lineage], known: &[Lineage], open: &HashSet<LineageId>) -> Decision {
     let mut by_id: HashMap<&LineageId, &Lineage> = HashMap::new();
     for lineage in known.iter().chain(claimed) {

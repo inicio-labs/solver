@@ -625,12 +625,12 @@ struct Writer {
 /// which are safe from any session: cancels and reservations still serialize
 /// through the maker control row, which works across sessions.
 ///
-/// With live at accept on (ADR 0008) a round also inserts, stops and deletes
-/// order rows, and with self-trade prevention at submit on (ADR 0009) it
-/// stops other orders of the maker. Such a round first share-locks the owner
-/// epoch this session was opened under and fails if a new owner has claimed
-/// it (see [`AcceptGate::resolve`](super::maker_db::AcceptGate::resolve)), so
-/// it never changes a book another process owns.
+/// A round with a submit may stop other orders of the maker (self-trade
+/// prevention at submit, ADR 0009), and with live at accept on (ADR 0008) it
+/// also inserts, stops and deletes order rows. Such a round first share-locks
+/// the owner epoch this session was opened under and fails if a new owner has
+/// claimed it (see [`AcceptGate::resolve`](super::maker_db::AcceptGate::resolve)),
+/// so it never changes a book another process owns.
 pub struct IntakeSession {
     url: String,
     application_name: String,

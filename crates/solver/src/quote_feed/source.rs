@@ -798,7 +798,41 @@ async fn serve(
         }
         out.clear();
         lock(state).next_frame(registered.connection, &mut last, &mut out)?;
+        #[cfg(test)]
+        if take_injected_panic(hello) {
+            panic!("a writer panic, injected by a test");
+        }
         write_frames(stream, &out).await?;
+    }
+}
+
+/// Session nonces whose writers a test wants to panic: the next frame such
+/// a writer would write panics it instead. Keyed by the session, so a test
+/// never panics another test's writer.
+#[cfg(test)]
+pub(crate) static PANIC_NEXT_WRITE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Panic the writers of the session with `nonce` once, at their next frame.
+#[cfg(test)]
+pub(crate) fn inject_writer_panic(nonce: u64) {
+    PANIC_NEXT_WRITE.lock().unwrap().push(nonce);
+}
+
+#[cfg(test)]
+fn take_injected_panic(hello: &proto::Frame) -> bool {
+    let Some(proto::frame::Kind::Hello(hello)) = &hello.kind else {
+        return false;
+    };
+    let Some(nonce) = hello.session.as_ref().map(|session| session.nonce) else {
+        return false;
+    };
+    let mut nonces = PANIC_NEXT_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    match nonces.iter().position(|&wanted| wanted == nonce) {
+        Some(at) => {
+            nonces.swap_remove(at);
+            true
+        }
+        None => false,
     }
 }
 

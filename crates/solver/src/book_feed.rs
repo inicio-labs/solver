@@ -138,6 +138,14 @@ impl<I> Default for BookBatch<I> {
 static SENT: AtomicU64 = AtomicU64::new(0);
 static APPLIED: AtomicU64 = AtomicU64::new(0);
 
+/// Start both counts again (a test that runs several feeds one after
+/// another). Process-wide: only for a test that runs alone (the R2 gate).
+#[cfg(test)]
+pub(crate) fn reset_backlog() {
+    SENT.store(0, Ordering::Relaxed);
+    APPLIED.store(0, Ordering::Relaxed);
+}
+
 /// Order states sent and not yet applied, read at scrape time: up to one
 /// round's worth (the price API's mirror applies them every 250 ms) while the
 /// copy keeps up, growing while it falls behind, stalls or has stopped.

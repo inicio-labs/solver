@@ -62,13 +62,13 @@ jobs:
             crates/solver/tests/common/{mod,maker,node_like}.rs crates/solver/tests/local_node_018.rs \
             crates/solver/tests/integration_{already_consumed,bounded_price,bounded_price_scenarios,maker_gateway,partial_fill,post_commit_kill,startup_failure,three_user_direct,unpriced_direct}.rs \
             crates/e2e/src/{artifacts,provision,run}.rs src/main.rs crates/solver/build.rs \
-            crates/quote-api/src/main.rs
+            crates/quote-api/src/main.rs crates/quote-api/src/bin/quote-shadow.rs
       - name: Compile workspace
         run: cargo check --workspace --locked
       - name: Lint solver packages
         run: cargo clippy -p solver -p solver-bin -p quote-api -p mock-binance -p e2e --locked
       - name: Pure solver tests
-        run: cargo test -p solver --locked
+        run: cargo test -p solver -p quote-api --locked
       # The live Binance test is skipped: Binance's main endpoints refuse
       # some regions, including US runners. Run it by hand (see the test).
       - name: PostgreSQL library tests

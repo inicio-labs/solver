@@ -7,7 +7,10 @@ description = "The public price API answered from the solver's quote feed (docs/
 [dependencies]
 solver = { path = "../solver" }
 anyhow = "1.0"
-tokio = { version = "1.40", features = ["rt", "macros", "signal"] }
+tokio = { version = "1.40", features = ["rt", "macros", "signal", "time"] }
 tokio-util = { version = "0.7", default-features = false, features = ["rt"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "json", "ansi", "std"] }
+# quote-shadow: compares the solver's API with a quote host's.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+serde_json = "1.0"

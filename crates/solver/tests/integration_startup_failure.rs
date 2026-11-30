@@ -88,6 +88,7 @@ async fn startup_failure_surfaces_clean_error_no_hang() -> Result<()> {
                 pairs: vec![], // no pairs needed; executor build fails first
                 engine: common::engine_config(),
                 binance: binance.config(),
+                quote_feed: Default::default(),
             };
 
             let cancel = CancellationToken::new();
@@ -243,6 +244,7 @@ async fn a_solver_without_its_gateway_refuses_unconfirmed_orders() -> Result<()>
         pairs: vec![],
         engine,
         binance: binance.config(),
+        quote_feed: Default::default(),
     };
     let factory: Arc<dyn solver::ClientFactory> = Arc::new(FailingExecutorFactory {
         rpc,

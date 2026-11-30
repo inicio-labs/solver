@@ -14,7 +14,7 @@ use miden_protocol::testing::account_id::{
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
-use super::{build_app, PriceApiConfig, PriceApiState};
+use super::{build_app, PriceApiConfig, PriceApiState, QuoteInputs};
 use crate::book_feed::{BookEntry, BookFeed, OrderState};
 use crate::db::postgres_models::RegisteredTokenRow;
 use crate::matching::types::{BookLevel, RateKey, SwapBookSnapshot};
@@ -112,12 +112,14 @@ fn app(
     let (_stats_tx, stats_rx) = watch::channel(Arc::new(stats));
     let state = PriceApiState::new(
         &cfg(),
-        prices,
+        QuoteInputs {
+            prices,
+            book: book_rx,
+            remembered: remembered_rx,
+            stats: stats_rx,
+        },
         tokens,
         &markets(),
-        book_rx,
-        remembered_rx,
-        stats_rx,
     );
     build_app(state, &cfg())
 }
@@ -1439,21 +1441,36 @@ async fn live_server(wait_ms: u64, stats: SettlementStats) -> Live {
     let (remembered_tx, remembered_rx) = watch::channel(Arc::new(RememberedPrices::new()));
     let (_stats_tx, stats_rx) = watch::channel(Arc::new(stats));
     let (depth, depth_rx) = tokio::sync::mpsc::unbounded_channel();
-    tokio::spawn(super::mirror_depth(
-        depth_rx,
-        book_tx,
-        remembered_tx,
-        prices.clone(),
-        config.clearing_fee_ppm,
+    // The quote feed thread's round loop, with nothing to send to.
+    let feed = crate::quote_feed::source::FeedState::new(
+        prices.borrow().clone(),
+        stats_rx.borrow().clone(),
+    );
+    tokio::spawn(crate::quote_feed::source::run_rounds(
+        crate::quote_feed::source::Inputs {
+            batches: depth_rx,
+            prices: prices.clone(),
+            stats: stats_rx.clone(),
+            fee_ppm: config.clearing_fee_ppm,
+        },
+        Arc::new(std::sync::Mutex::new(feed)),
+        crate::quote_feed::source::Outputs {
+            book: book_tx,
+            remembered: remembered_tx,
+        },
+        watch::channel(0).0,
+        tokio_util::sync::CancellationToken::new(),
     ));
     let state = PriceApiState::new(
         &config,
-        prices,
+        QuoteInputs {
+            prices,
+            book: book_rx,
+            remembered: remembered_rx,
+            stats: stats_rx,
+        },
         tokens,
         &markets(),
-        book_rx,
-        remembered_rx,
-        stats_rx,
     );
     let waiters = Arc::clone(&state.waiters);
     Live {

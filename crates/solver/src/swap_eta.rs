@@ -45,10 +45,10 @@ pub const WINDOW_SECS: u64 = 24 * 60 * 60;
 /// full window. Accepted trade-off: bounds memory for hot pairs.
 const MAX_SAMPLES_PER_PAIR: usize = 1000;
 
-#[derive(Clone, Copy, Debug)]
-struct Sample {
-    at_unix: UnixSecs,
-    duration_secs: u64,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Sample {
+    pub(crate) at_unix: UnixSecs,
+    pub(crate) duration_secs: u64,
 }
 
 /// In-memory rolling window of recent settlement durations, keyed by directed
@@ -84,6 +84,25 @@ impl SettlementStats {
         while q.len() > MAX_SAMPLES_PER_PAIR {
             q.pop_front();
         }
+    }
+
+    /// Every pair's retained samples, oldest first.
+    pub(crate) fn pairs(&self) -> impl Iterator<Item = (&(TokenId, TokenId), &VecDeque<Sample>)> {
+        self.by_pair.iter()
+    }
+
+    /// `pair`'s retained samples, oldest first.
+    pub(crate) fn samples(&self, pair: &(TokenId, TokenId)) -> Option<&VecDeque<Sample>> {
+        self.by_pair.get(pair)
+    }
+
+    /// Replace `pair`'s samples (the quote host's copy), keeping at most
+    /// [`MAX_SAMPLES_PER_PAIR`], the newest.
+    pub(crate) fn set_samples(&mut self, pair: (TokenId, TokenId), mut samples: VecDeque<Sample>) {
+        while samples.len() > MAX_SAMPLES_PER_PAIR {
+            samples.pop_front();
+        }
+        self.by_pair.insert(pair, samples);
     }
 
     /// Median settlement seconds for `pair` over the last window as of

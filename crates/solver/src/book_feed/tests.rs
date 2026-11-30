@@ -79,10 +79,6 @@ fn every_field_moves_the_digest() {
     let (offered, requested) = base.pair;
     let changed = [
         BookEntry {
-            id: note(3),
-            ..base
-        },
-        BookEntry {
             pair: (requested, offered),
             ..base
         },
@@ -116,6 +112,19 @@ fn every_field_moves_the_digest() {
     for other in changed {
         assert_ne!(digest(base), digest(other), "{other:?}");
     }
+}
+
+#[test]
+fn the_digest_does_not_depend_on_the_order_id() {
+    // A copy keyed by feed numbers has the matcher's digest.
+    let mut by_note = BookCopy::default();
+    by_note.insert(entry(1, 10, 5));
+    by_note.insert(entry(2, 30, 10));
+    let mut by_number = BookCopy::default();
+    by_number.insert(entry(1, 10, 5).with_id(7_u64));
+    by_number.insert(entry(2, 30, 10).with_id(8_u64));
+    assert_eq!(by_note.digest(pair()), by_number.digest(pair()));
+    assert_ne!(by_number.digest(pair()), 0);
 }
 
 #[test]

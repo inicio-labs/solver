@@ -250,17 +250,28 @@ fn append_health_metrics(body: &mut String, last_sync_unix_seconds: u64) {
              solver_fee_checked_timestamp_seconds {checked_at}"
         );
     }
-    let commit: String = option_env!("SOLVER_GIT_COMMIT")
+    crate::quote_feed::source::metrics::render(body);
+    let _ = writeln!(
+        body,
+        "solver_build_info{{version=\"{}\",commit=\"{}\"}} 1",
+        env!("CARGO_PKG_VERSION"),
+        build_commit(),
+    );
+}
+
+/// The commit this binary was built from (`SOLVER_GIT_COMMIT`), or `unknown`.
+fn build_commit() -> String {
+    option_env!("SOLVER_GIT_COMMIT")
         .unwrap_or("unknown")
         .chars()
         .filter(char::is_ascii_alphanumeric)
         .take(40)
-        .collect();
-    let _ = writeln!(
-        body,
-        "solver_build_info{{version=\"{}\",commit=\"{commit}\"}} 1",
-        env!("CARGO_PKG_VERSION"),
-    );
+        .collect()
+}
+
+/// The version and commit, as the quote feed's `Hello` reports them.
+pub(crate) fn build_id() -> String {
+    format!("{} {}", env!("CARGO_PKG_VERSION"), build_commit())
 }
 
 /// Each maker's orders the matcher can choose, and matchable orders on pairs

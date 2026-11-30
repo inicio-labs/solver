@@ -153,6 +153,7 @@ async fn unpriced_token_not_settled_on_direct_path() -> Result<()> {
                 pairs,
                 engine: common::engine_config(),
                 binance: binance.config(),
+                quote_feed: Default::default(),
             };
 
             // FOOETH is not listed: startup fails and names the market.

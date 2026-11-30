@@ -1,0 +1,241 @@
+// Quote feed: the solver's book, prices and settlement times, one way to a
+// quote host (docs/quote-feed.md). The solver only writes; it never reads the
+// socket. Each frame is a 4-byte big-endian length, then one `Frame`.
+//
+// A connection carries, in order: one Hello, a snapshot (SnapshotBegin, one
+// SnapshotPair per pair holding orders, SnapshotEnd), then Batches and
+// Heartbeats. Every message holds the latest state of what it names, never a
+// "+/-" change, so applying a state twice changes nothing. Repair has one
+// path: the quote host closes the connection, the solver reconnects and sends
+// a new snapshot.
+//
+// Token IDs are an account ID's 15 bytes. Orders are named by a number that
+// lives for one session (no note IDs on the wire).
+syntax = "proto3";
+
+package solver.quote.v1;
+
+message Frame {
+  oneof kind {
+    Hello hello = 1;
+    SnapshotBegin snapshot_begin = 2;
+    SnapshotPair snapshot_pair = 3;
+    SnapshotEnd snapshot_end = 4;
+    Batch batch = 5;
+    Heartbeat heartbeat = 6;
+  }
+}
+
+// First on every connection.
+message Hello {
+  // Wire version; a quote host refuses one it does not speak.
+  uint32 protocol = 1;
+  // Operator-set network name (`quote_feed.network`); must match the host's.
+  string network = 2;
+  Session session = 3;
+  // The solver build (version and commit), for an alert on a mismatch.
+  string build = 4;
+  // What the solver loaded at startup and never changes while it runs.
+  Context context = 5;
+}
+
+// One solver process. `owner_epoch` is the database ownership epoch every
+// solver start increases: a Hello with a lower one is an older process.
+message Session {
+  uint64 owner_epoch = 1;
+  uint64 nonce = 2;
+}
+
+message Context {
+  // Registered tokens: ID, on-chain decimals, ticker.
+  repeated Token tokens = 1;
+  // The configured Binance asset of each token.
+  repeated AssetMapping assets = 2;
+  // Configured clearing pairs, in configuration order.
+  repeated ClearingMarket clearing = 3;
+  string valuation_quote = 4;
+  Terms terms = 5;
+}
+
+message Token {
+  bytes id = 1;
+  optional uint32 decimals = 2;
+  optional string ticker = 3;
+}
+
+message AssetMapping {
+  bytes token = 1;
+  string asset = 2;
+}
+
+message ClearingMarket {
+  string name = 1;
+  bytes base = 2;
+  bytes quote = 3;
+  string symbol = 4;
+  PairRules rules = 5;
+}
+
+message PairRules {
+  uint32 band_bps = 1;
+  optional uint64 quote_ttl_ms = 2;
+  // A decimal, in whole tokens of the pair's quote.
+  optional string reference_amount = 3;
+}
+
+// Answer terms of the solver's price API configuration.
+message Terms {
+  string vs_currency = 1;
+  string precision = 2;
+  uint64 matching_trigger_ms = 3;
+  uint64 sync_ms = 4;
+  uint64 proving_ms = 5;
+  uint64 block_ms = 6;
+  uint64 offmarket_tolerance_bps = 7;
+  uint32 clearing_fee_ppm = 8;
+}
+
+// A snapshot starts: everything but the orders, as of `seq`.
+message SnapshotBegin {
+  uint64 seq = 1;
+  // Milliseconds since this session's feed started, when the frame was built.
+  uint64 sent_ms = 2;
+  State state = 3;
+  // How many SnapshotPair frames follow.
+  uint32 pairs = 4;
+}
+
+// Live orders of one directed pair; a large pair comes in several frames.
+message SnapshotPair {
+  PairOrders orders = 1;
+}
+
+// The snapshot is complete: the digest of every pair holding orders.
+message SnapshotEnd {
+  uint64 seq = 1;
+  repeated PairDigest digests = 2;
+}
+
+// What changed since the connection's last frame: the latest state of every
+// order, price, remembered price and settlement time touched in rounds
+// `from_seq..=to_seq`, and the digest of every pair whose orders changed.
+message Batch {
+  uint64 from_seq = 1;
+  uint64 to_seq = 2;
+  uint64 sent_ms = 3;
+  repeated PairOrders live = 4;
+  repeated uint64 gone = 5;
+  repeated PairDigest digests = 6;
+  State state = 7;
+}
+
+// Nothing changed; the copy is still the book at `seq`.
+message Heartbeat {
+  uint64 seq = 1;
+  uint64 sent_ms = 2;
+}
+
+message DirectedPair {
+  bytes offered = 1;
+  bytes requested = 2;
+}
+
+message PairOrders {
+  DirectedPair pair = 1;
+  repeated Order orders = 2;
+}
+
+// What clearing reads from a live order.
+message Order {
+  uint64 id = 1;
+  uint64 rate_requested = 2;
+  uint64 rate_offered = 3;
+  uint64 priority = 4;
+  uint64 min_fill_step = 5;
+}
+
+message PairDigest {
+  DirectedPair pair = 1;
+  // 16 bytes, little-endian: the wrapping sum of the pair's order hashes.
+  bytes digest = 2;
+}
+
+// Non-order state. In a snapshot, all of it; in a batch, only what changed.
+message State {
+  // The Binance markets confirmed so far, whole, when they changed.
+  optional Markets markets = 1;
+  repeated SymbolQuote quotes = 2;
+  repeated RememberedPrice remembered = 3;
+  repeated DirectedPair forgotten = 4;
+  // Each changed pair's settlement times, whole.
+  repeated PairSamples settlements = 5;
+  optional bool executor_accepting = 6;
+}
+
+message Markets {
+  repeated string symbols = 1;
+  repeated ConfirmedPair pairs = 2;
+  repeated Valuation valuations = 3;
+  // The clearing TTL.
+  uint64 ttl_ms = 4;
+}
+
+message ConfirmedPair {
+  bytes base = 1;
+  bytes quote = 2;
+  uint32 symbol = 3;
+  // Binance quotes the pair the other way round.
+  bool reverse = 4;
+  uint32 base_decimals = 5;
+  uint32 quote_decimals = 6;
+  PairRules rules = 7;
+}
+
+message Valuation {
+  bytes token = 1;
+  // The symbol pricing the token; absent for the valuation quote itself.
+  optional uint32 symbol = 2;
+}
+
+message SymbolQuote {
+  uint32 symbol = 1;
+  oneof quote {
+    Missing missing = 2;
+    ValidQuote valid = 3;
+    uint64 invalid_update_id = 4;
+  }
+}
+
+message Missing {}
+
+message ValidQuote {
+  uint64 update_id = 1;
+  // The exact midpoint, as a decimal.
+  string mid = 2;
+  // How old the quote was when the frame was built.
+  uint64 age_ms = 3;
+}
+
+message Price {
+  // 32 bytes each, big-endian.
+  bytes quote_units = 1;
+  bytes base_units = 2;
+}
+
+message RememberedPrice {
+  DirectedPair pair = 1;
+  Price limit = 2;
+  // How long the book has had nothing crossing, when the frame was built;
+  // absent while the last walk still found the makers.
+  optional uint64 empty_for_ms = 3;
+}
+
+message PairSamples {
+  DirectedPair pair = 1;
+  repeated Sample samples = 2;
+}
+
+message Sample {
+  uint64 at_unix = 1;
+  uint64 duration_secs = 2;
+}

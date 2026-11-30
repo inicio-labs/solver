@@ -57,6 +57,8 @@ pub(crate) enum ConfigError {
     InvalidClearingFee { fee: u32, maximum: u32 },
     #[error("engine.{0} must be at least 1")]
     ZeroMakerIntakeLimit(&'static str),
+    #[error("quote_feed: {0}")]
+    QuoteFeed(&'static str),
     #[error("engine.{name} must be between {min} and {max}, got {value}")]
     SettingOutOfRange {
         name: &'static str,
@@ -121,6 +123,28 @@ pub struct SolverConfig {
     pub pairs: Vec<AssetPairConfig>,
     pub engine: EngineConfig,
     pub binance: BinanceConfig,
+    /// The one-way feed to quote hosts (docs/quote-feed.md); off when absent.
+    #[serde(default)]
+    pub quote_feed: QuoteFeedConfig,
+}
+
+/// `[quote_feed]`: where the solver sends its book, prices and settlement
+/// times. Sending is off by default; the feed thread still keeps the copy the
+/// in-process price API quotes from.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuoteFeedConfig {
+    /// Kill switch: `false` sends nothing.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Quote hosts as `name:port`, resolved on every connection attempt so a
+    /// replaced machine is found by its name. One or two.
+    #[serde(default)]
+    pub endpoints: Vec<String>,
+    /// This solver's network name (for example `testnet`); a quote host
+    /// refuses a feed for another network.
+    #[serde(default)]
+    pub network: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -606,6 +630,30 @@ fn check_binance(binance: &BinanceConfig) -> std::result::Result<(), ConfigError
     check_endpoint("rest_endpoint", &binance.rest_endpoint, ["http", "https"])
 }
 
+/// A feed that is on names one or two endpoints and its network.
+fn check_quote_feed(feed: &QuoteFeedConfig) -> std::result::Result<(), ConfigError> {
+    if !feed.enabled {
+        return Ok(());
+    }
+    if !(1..=2).contains(&feed.endpoints.len()) {
+        return Err(ConfigError::QuoteFeed("enabled needs one or two endpoints"));
+    }
+    if feed.endpoints.iter().any(|endpoint| {
+        endpoint
+            .rsplit_once(':')
+            .is_none_or(|(host, port)| host.is_empty() || port.parse::<u16>().is_err())
+    }) {
+        return Err(ConfigError::QuoteFeed("each endpoint must be name:port"));
+    }
+    if feed.endpoints.len() == 2 && feed.endpoints[0] == feed.endpoints[1] {
+        return Err(ConfigError::QuoteFeed("the two endpoints must differ"));
+    }
+    if feed.network.trim().is_empty() {
+        return Err(ConfigError::QuoteFeed("enabled needs a network name"));
+    }
+    Ok(())
+}
+
 impl SolverConfig {
     pub fn load(path: &str) -> Result<Self> {
         let content = std::fs::read_to_string(path)
@@ -724,6 +772,7 @@ impl SolverConfig {
                 ));
             }
         }
+        check_quote_feed(&self.quote_feed)?;
         check_binance(&self.binance)?;
         self.market_plan()?;
         Ok(())
@@ -831,6 +880,43 @@ mod tests {
         let mut config = example();
         change(&mut config);
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn a_quote_feed_that_is_on_names_its_endpoints_and_network() {
+        accepted(|c| c.quote_feed.endpoints = vec!["not checked while off".into()]);
+        let on = |c: &mut SolverConfig| {
+            c.quote_feed.enabled = true;
+            c.quote_feed.endpoints = vec!["quote-feed.internal:7070".into()];
+            c.quote_feed.network = "testnet".into();
+        };
+        accepted(on);
+        let error = check(|c| {
+            on(c);
+            c.quote_feed.endpoints.clear();
+        });
+        assert!(error.contains("one or two endpoints"), "{error}");
+        for endpoint in ["no-port", ":7070", "host:port", "host:70700"] {
+            let error = check(|c| {
+                on(c);
+                c.quote_feed.endpoints = vec![endpoint.into()];
+            });
+            assert!(error.contains("name:port"), "{endpoint}: {error}");
+        }
+        let error = check(|c| {
+            on(c);
+            c.quote_feed.endpoints = vec!["a:1".into(), "a:1".into()];
+        });
+        assert!(error.contains("differ"), "{error}");
+        let error = check(|c| {
+            on(c);
+            c.quote_feed.network = " ".into();
+        });
+        assert!(error.contains("network"), "{error}");
+        assert!(EXAMPLE.contains("\n[quote_feed]\n"));
+        let misspelled = EXAMPLE.replace("\n[quote_feed]\n", "\n[quote_feed]\nenable = true\n");
+        let parsed: Result<SolverConfig, _> = toml::from_str(&misspelled);
+        assert!(parsed.unwrap_err().to_string().contains("enable"));
     }
 
     #[test]

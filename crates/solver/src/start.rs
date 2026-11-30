@@ -19,7 +19,7 @@ use std::time::Duration;
 use anyhow::{anyhow, Context, Result};
 use miden_protocol::account::AccountId;
 use thiserror::Error;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::LocalSet;
 use tokio_util::sync::CancellationToken;
 
@@ -27,8 +27,10 @@ use crate::client_factory::ClientFactory;
 use crate::config::SolverConfig;
 use crate::db;
 use crate::matcher::ClearingRuntime;
+use crate::matching::types::SwapBookSnapshot;
 use crate::pipeline::{self, PipelineConfig};
 use crate::price::{spawn_price_feed_thread, FeedMetrics};
+use crate::swap_eta::RememberedPrices;
 use crate::types::TokenId;
 
 #[derive(Debug, Error)]
@@ -489,11 +491,57 @@ pub async fn start(
             return Err(abort_startup(&cancel, threads, error).await);
         }
     };
+    // 12b'. QUOTE FEED THREAD (docs/quote-feed.md): the only reader of the
+    //       matcher's book batches. It keeps the copy the price API quotes
+    //       from and, when `[quote_feed]` is on, sends it to the quote hosts.
+    //       Outside the shutdown join: nothing waits for it, and nothing a
+    //       quote host does reaches the matcher.
+    let (book_out, book_rx) = watch::channel(Arc::new(SwapBookSnapshot::default()));
+    let (remembered_out, remembered_rx) = watch::channel(Arc::new(RememberedPrices::new()));
+    let sending = config
+        .quote_feed
+        .enabled
+        .then(|| crate::quote_feed::source::Sending {
+            endpoints: config.quote_feed.endpoints.clone(),
+            session: crate::quote_feed::source::Session {
+                network: config.quote_feed.network.clone(),
+                owner_epoch: u64::try_from(db_pool.owner_epoch()).unwrap_or(0),
+                nonce: rand::random(),
+                build: crate::obs::build_id(),
+                context: crate::quote_feed::wire::Context {
+                    tokens: tokens.clone(),
+                    plan: market_plan.clone(),
+                    terms: price_api_cfg.terms(),
+                },
+            },
+        });
+    let spawned = crate::quote_feed::source::spawn_feed_thread(
+        sending,
+        crate::quote_feed::source::Inputs {
+            batches: channels.feed_rx,
+            prices: channels.prices_rx.clone(),
+            stats: channels.stats_rx.clone(),
+            fee_ppm: config.engine.clearing_fee_ppm,
+        },
+        crate::quote_feed::source::Outputs {
+            book: book_out,
+            remembered: remembered_out,
+        },
+        cancel.clone(),
+    );
+    if let Err(error) = spawned {
+        let error = anyhow::Error::from(error).context("spawn quote feed thread");
+        return Err(abort_startup(&cancel, threads, error).await);
+    }
+
     let spawned = crate::price_api::spawn_price_api_thread(
         price_api_cfg,
-        channels.prices_rx,
-        channels.feed_rx,
-        channels.stats_rx,
+        crate::price_api::QuoteInputs {
+            prices: channels.prices_rx,
+            book: book_rx,
+            remembered: remembered_rx,
+            stats: channels.stats_rx,
+        },
         tokens,
         market_plan,
         cancel.clone(),

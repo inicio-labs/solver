@@ -294,6 +294,7 @@ impl Qa {
                 retry_max: Duration::from_millis(500),
                 ..Default::default()
             },
+            quote_feed: Default::default(),
         }
     }
 

@@ -893,6 +893,12 @@ impl PgPool {
         }
     }
 
+    /// The ownership epoch this process claimed at startup: every solver
+    /// start increases it.
+    pub fn owner_epoch(&self) -> i64 {
+        self.writer_config.owner_epoch
+    }
+
     /// A database failure requiring coordinated shutdown and startup hydration.
     pub fn fatal_token(&self) -> CancellationToken {
         self.fatal_db.clone()

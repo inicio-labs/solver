@@ -331,6 +331,7 @@ async fn three_user_direct_matching() -> Result<()> {
                 )],
                 engine: common::engine_config(),
                 binance: binance.config(),
+                quote_feed: Default::default(),
             };
 
             // 7. Spawn solver::start with the L2 factory. start() spawns the

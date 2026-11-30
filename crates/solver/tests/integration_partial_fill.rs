@@ -206,6 +206,7 @@ async fn partial_fill_repro() -> Result<()> {
                 pairs: vec![common::pair_config("IBTC-IUSDT", ibtc.id(), "BTC", iusdt.id(), "USDT", "BTCUSDT")],
                 engine: common::engine_config(),
                 binance: binance.config(),
+                quote_feed: Default::default(),
             };
 
             let cancel = CancellationToken::new();

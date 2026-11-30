@@ -15,6 +15,7 @@ pub mod order;
 pub mod config;
 pub mod swap_eta;
 pub mod book_feed;
+pub mod quote_feed;
 pub mod clearing;
 
 pub mod client_factory;

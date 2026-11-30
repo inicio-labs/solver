@@ -30,8 +30,6 @@ static PRICE_SKIPS: [AtomicU64; PriceUnavailable::COUNT] =
 static BOUNDED_OFF_MID: AtomicU64 = AtomicU64::new(0);
 static BOUNDED_FALLBACKS: [AtomicU64; MidFallback::COUNT] =
     [const { AtomicU64::new(0) }; MidFallback::COUNT];
-static WALK_SIT_OUTS: AtomicU64 = AtomicU64::new(0);
-static WALK_BENCHED_FILLED: AtomicU64 = AtomicU64::new(0);
 /// Each maker's live orders, published every [`BOOK_GAUGES_EVERY`]. A maker
 /// seen since start stays listed, at 0 once it has none.
 static MAKER_LIVE_ORDERS: LazyLock<Mutex<BTreeMap<MakerId, u64>>> = LazyLock::new(Mutex::default);
@@ -44,7 +42,7 @@ const BOOK_GAUGES_EVERY: Duration = Duration::from_secs(1);
 #[derive(Clone, Copy, Debug, strum::IntoStaticStr, strum::EnumCount, strum::EnumIter)]
 #[strum(serialize_all = "snake_case")]
 enum MidFallback {
-    /// Nothing crossed inside the band once rule B had sat stale orders out.
+    /// Nothing crossed inside the band.
     WalkFoundNothing,
     /// Admission and matching at the walk's price traded nothing.
     NothingAtPrice,
@@ -191,17 +189,6 @@ pub(crate) fn bounded_fallbacks() -> impl Iterator<Item = (&'static str, u64)> {
             BOUNDED_FALLBACKS[reason as usize].load(Ordering::Relaxed),
         )
     })
-}
-
-/// Maker orders rule B sat out while pricing.
-pub(crate) fn walk_sit_outs() -> u64 {
-    WALK_SIT_OUTS.load(Ordering::Relaxed)
-}
-
-/// Orders the walk sat out that admission still let fill at the walk's
-/// price: the fingerprint of the dust-bid lever (issue #62).
-pub(crate) fn walk_benched_filled() -> u64 {
-    WALK_BENCHED_FILLED.load(Ordering::Relaxed)
 }
 
 /// Worker inputs for pair clearing and optional RFQ routing. Internal clearing
@@ -377,7 +364,6 @@ pub(super) fn internal_clear(
         .iter()
         .map(|filled| filled.note_id)
         .collect();
-    let self_trade_cancels = combined.self_trade_cancels();
     match exec_tx.try_send(combined) {
         Ok(()) => {}
         // Unreachable while the matcher is the only sender; if it ever
@@ -390,23 +376,20 @@ pub(super) fn internal_clear(
     }
     // Keep the parents in memory but off the matchable index. A definite
     // failure reactivates them; confirmation removes them permanently.
-    // Sit-outs waiting to be cancelled leave the index too, until the
-    // executor's final message removes or returns them (ADR 0005).
-    for note_id in sent.iter().chain(&self_trade_cancels) {
+    for note_id in &sent {
         book.deactivate(*note_id);
     }
     book.track_matched(&sent, now_millis());
     tracing::info!(
         pairs = included_pairs,
         orders = sent.len(),
-        self_trade_cancels = self_trade_cancels.len(),
         "combined clearing batch sent to executor"
     );
     Ok(())
 }
 
-/// A pair's accepted plan: its execution batch with the sit-outs to cancel
-/// attached, and what the fills release on each side.
+/// A pair's accepted plan: its execution batch, and what the fills release
+/// on each side.
 struct Cleared {
     execution: ExecutionBatch,
     released: PairAmounts,
@@ -434,7 +417,7 @@ fn clear_pair_at(
     price: BatchPrice,
     config: &ClearingConfig,
 ) -> Result<Option<Cleared>, Box<ClearFailure>> {
-    let (batch, self_trade) = book
+    let batch = book
         .build_pair_batch(base, quote, price, config)
         .map_err(ClearFailure::at("clearing admission failed"))?;
     let plan = match PairMatcher::new(&batch, config).clear() {
@@ -457,10 +440,9 @@ fn clear_pair_at(
         }
         Err(error) => return Err(ClearFailure::at("pair clearing failed")(error)),
     };
-    let mut execution = plan.to_execution_batch(&batch).map_err(ClearFailure::at(
+    let execution = plan.to_execution_batch(&batch).map_err(ClearFailure::at(
         "clearing execution batch construction failed",
     ))?;
-    book.attach_self_trade_cancels(self_trade, &mut execution);
     tracing::info!(
         %base,
         %quote,
@@ -515,7 +497,6 @@ fn clear_pair_bounded(
         band_bps,
         config.protocol_fee_ppm,
         config.max_orders_per_side,
-        config.self_trade_prevention,
     ) {
         Ok(Some(walk)) => walk,
         Ok(None) => {
@@ -527,7 +508,6 @@ fn clear_pair_bounded(
             return fallback(MidFallback::WalkError);
         }
     };
-    WALK_SIT_OUTS.fetch_add(walk.sit_outs.len() as u64, Ordering::Relaxed);
     if walk.price == mid {
         return clear_pair_or_log(book, base, quote, mid, config);
     }
@@ -552,14 +532,7 @@ fn clear_pair_bounded(
         }
     };
     BOUNDED_OFF_MID.fetch_add(1, Ordering::Relaxed);
-    let benched_filled = cleared
-        .execution
-        .filled_notes
-        .iter()
-        .filter(|filled| walk.sit_outs.contains(&filled.note_id))
-        .count();
-    WALK_BENCHED_FILLED.fetch_add(benched_filled as u64, Ordering::Relaxed);
-    log_bounded_price(base, quote, mid, &walk, &cleared, benched_filled);
+    log_bounded_price(base, quote, mid, &walk, &cleared);
     Some(cleared.execution)
 }
 
@@ -569,7 +542,6 @@ fn log_bounded_price(
     mid: BatchPrice,
     walk: &BoundedPrice,
     cleared: &Cleared,
-    benched_filled: usize,
 ) {
     tracing::info!(
         %base,
@@ -584,9 +556,7 @@ fn log_bounded_price(
         released_base = cleared.released.base,
         released_quote = cleared.released.quote,
         stop = ?walk.stop,
-        sit_outs = walk.sit_outs.len(),
         price_setter = ?walk.price_setter,
-        benched_filled,
         "pair cleared at its bounded price"
     );
 }
@@ -1152,7 +1122,7 @@ mod tests {
             fn walk(&self, band_bps: u16) -> Option<BoundedPrice> {
                 let mid = BatchPrice::from_ratio(2, 1).unwrap();
                 self.book
-                    .bounded_price(imiden(), iusdt(), mid, band_bps, 0, 100, true)
+                    .bounded_price(imiden(), iusdt(), mid, band_bps, 0, 100)
                     .unwrap()
             }
         }
@@ -1188,17 +1158,16 @@ mod tests {
             }
         }
 
-        /// Rule B sits the maker's stale ask out, so the walk finds nothing;
-        /// the mid still trades it, exactly as without a band.
+        /// Nothing crosses inside the band: the walk finds nothing and the
+        /// mid is tried, exactly as without a band.
         #[test]
-        fn when_the_walk_finds_nothing_the_mid_still_trades() {
+        fn when_the_walk_finds_nothing_the_mid_is_tried() {
             let mut book = Book::new();
-            let stale_ask = book.order(SELL, -300, 5, false, Some((7, 1)));
-            book.order(BUY, -190, 5, false, Some((7, 2)));
-            let buyer = book.order(BUY, 20, 5, false, None);
+            book.order(SELL, 300, 5, false, Some((7, 1)));
+            book.order(BUY, -300, 5, false, None);
             assert!(book.walk(30).is_none());
             let before = fallbacks("walk_found_nothing");
-            assert_eq!(book.tick(30, false), sorted(vec![stale_ask, buyer]));
+            assert!(book.tick(30, false).is_empty());
             assert!(fallbacks("walk_found_nothing") > before);
         }
 
@@ -1219,23 +1188,6 @@ mod tests {
             let before = fallbacks("nothing_at_price");
             assert_eq!(book.tick(30, false), sorted(vec![seller, small_buyer]));
             assert!(fallbacks("nothing_at_price") > before);
-        }
-
-        /// Known gap, issue #62: a dust bid benches the maker's own ask in
-        /// the walk, the price rises to the next maker's ask, and the benched
-        /// ask still fills first. The metric counts it.
-        #[test]
-        fn the_dust_bid_lever_shows_in_the_metric() {
-            let mut book = Book::new();
-            let x_ask = book.order(SELL, 50, 50, false, Some((1, 1)));
-            book.order(BUY, 55, 1, false, Some((1, 2)));
-            book.order(SELL, 80, 50, false, Some((2, 1)));
-            book.order(BUY, 500, 60, false, None);
-            let walk = book.walk(30).unwrap();
-            assert_eq!(walk.sit_outs, vec![x_ask]);
-            let before = walk_benched_filled();
-            assert!(book.tick(30, false).contains(&x_ask));
-            assert!(walk_benched_filled() > before);
         }
     }
 

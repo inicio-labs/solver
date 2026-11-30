@@ -1,0 +1,61 @@
+# quote-api in slot %i (blue or green): two slots on one host, so a new build
+# starts beside the old one and takes over without a gap (docs/quote-host.md,
+# Deploy). Config: /etc/quote-api/%i.toml. Binary: /opt/quote-api/%i/quote-api.
+[Unit]
+Description=quote-api (%i)
+After=network-online.target
+Wants=network-online.target
+# Keep restarting: a restart loop is visible in the alerts, a unit left
+# failed is not serving at all.
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+ExecStart=/opt/quote-api/%i/quote-api --config /etc/quote-api/%i.toml
+Environment=LOG_FORMAT=json
+Environment=RUST_LOG=info
+# The process pings the watchdog every quarter of this while its feed loop and
+# its API runtime both run tasks; a frozen process is killed and restarted.
+WatchdogSec=15
+Restart=always
+RestartSec=1
+TimeoutStopSec=10
+
+# Memory only: a container-like limit, so a leak restarts it instead of the host.
+MemoryMax=1G
+LimitNOFILE=65536
+TasksMax=256
+
+# Hardening: no state, no privileges, nothing on disk but its binary and config.
+DynamicUser=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+# A refused call fails with EPERM instead of killing the process.
+SystemCallErrorNumber=EPERM
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

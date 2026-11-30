@@ -328,9 +328,9 @@ pub(crate) enum Probe {
 /// levels with `probe` added, or the mid when the pair has no band or nothing
 /// crosses. `sells` and `buys` are the pair's two sides, best first.
 ///
-/// Levels carry no maker identity, so there is no self-trade prevention here:
-/// a maker crossed with itself can make this differ from the matcher's price.
-/// A level counts as one order toward the per-side cap (issue #64).
+/// Levels carry no maker identity, and the matcher's walk does not look at
+/// makers either. A level counts as one order toward the per-side cap
+/// (issue #64).
 #[cfg(test)]
 pub(crate) fn expected_price(
     market: &OrderMarket,

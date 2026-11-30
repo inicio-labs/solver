@@ -91,8 +91,15 @@ A quote host that follows this contract never answers from a book the solver did
   or a heartbeat whose `seq` is the copy's. A `Hello` or a frame on a connection still in its
   snapshot does not.
 - **One session at a time.** A `Hello` with a lower `owner_epoch` than the current session's is an
-  older solver process: refuse it. An equal or higher one replaces the current connection.
-- **Lag**: the lowest `arrival − sent_ms` seen in a session is the baseline; each frame's lag is its
-  own `arrival − sent_ms` minus it. The baseline resets with every new session (a new process has a
-  new clock base).
+  older solver process: refuse it while the current session is connected or its copy is recent
+  (once it is gone, accept it: the database's epoch can go back after a restore). An equal or
+  higher one replaces the current connection. The new session's tokens, pairs and terms take effect
+  with its first accepted snapshot, never beside the older session's copy.
+- **Only connections that said Hello count.** Frames already queued from a connection that was
+  closed are ignored, a Hello among them too; a connection that sends no Hello within the silence
+  limit is closed.
+- **Lag**: the lowest `arrival − sent_ms` of the session's last 5 minutes is the baseline; each
+  frame's lag is its own `arrival − sent_ms` minus it. The baseline resets with every new session (a
+  new process has a new clock base); a one-off step between the clocks is forgiven once it is older
+  than the window.
 - **Silence** is measured in bytes, not frames: a large snapshot on a slow link is still progress.

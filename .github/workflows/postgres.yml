@@ -61,11 +61,12 @@ jobs:
             crates/solver/src/price_api/tests.rs crates/solver/src/start.rs \
             crates/solver/tests/common/{mod,maker,node_like}.rs crates/solver/tests/local_node_018.rs \
             crates/solver/tests/integration_{already_consumed,bounded_price,bounded_price_scenarios,maker_gateway,partial_fill,post_commit_kill,startup_failure,three_user_direct,unpriced_direct}.rs \
-            crates/e2e/src/{artifacts,provision,run}.rs src/main.rs crates/solver/build.rs
+            crates/e2e/src/{artifacts,provision,run}.rs src/main.rs crates/solver/build.rs \
+            crates/quote-api/src/main.rs
       - name: Compile workspace
         run: cargo check --workspace --locked
       - name: Lint solver packages
-        run: cargo clippy -p solver -p solver-bin -p mock-binance -p e2e --locked
+        run: cargo clippy -p solver -p solver-bin -p quote-api -p mock-binance -p e2e --locked
       - name: Pure solver tests
         run: cargo test -p solver --locked
       # The live Binance test is skipped: Binance's main endpoints refuse
@@ -114,7 +115,7 @@ jobs:
       - name: Native database libraries
         run: sudo apt-get update && sudo apt-get install -y libpq-dev libsqlite3-dev
       - name: Release build with PostgreSQL and SQLite client stores
-        run: cargo build --release -p solver-bin --locked
+        run: cargo build --release -p solver-bin -p quote-api --locked
 
   # The maker kit is its own Cargo project with its own lockfile, outside the
   # workspace, so nothing above compiles it. Its build script generates the

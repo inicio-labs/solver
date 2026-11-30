@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/solver", "crates/consume-script", "crates/e2e", "crates/mock-binance", "crates/mock-mirror", "crates/lp-sdk"]
+members = ["crates/solver", "crates/consume-script", "crates/e2e", "crates/mock-binance", "crates/mock-mirror", "crates/lp-sdk", "crates/quote-api"]
 resolver = "2"
 
 [workspace.dependencies]

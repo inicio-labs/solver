@@ -115,7 +115,7 @@ impl Receiver {
                     }
                 }
                 Kind::Batch(_) | Kind::Heartbeat(_) => {
-                    self.copy.as_mut().unwrap().apply(&frame, arrival)?
+                    self.copy.as_mut().unwrap().apply(&frame, arrival)?;
                 }
             }
         }

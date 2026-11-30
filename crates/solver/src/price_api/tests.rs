@@ -14,7 +14,7 @@ use miden_protocol::testing::account_id::{
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
-use super::{build_app, PriceApiConfig, PriceApiState, QuoteInputs};
+use super::{build_app, AnswerTerms, PriceApiConfig, PriceApiState, QuoteInputs};
 use crate::book_feed::{BookEntry, BookFeed, OrderState};
 use crate::db::postgres_models::RegisteredTokenRow;
 use crate::matching::types::{BookLevel, RateKey, SwapBookSnapshot};
@@ -53,14 +53,18 @@ struct Harness {
 
 fn cfg() -> PriceApiConfig {
     PriceApiConfig {
-        bind: "127.0.0.1".into(),
-        port: 0,
+        listen: "127.0.0.1:0".parse().unwrap(),
         max_batch: 3,
         timeout_ms: 2000,
         workers: 2,
         max_connections: 1024,
         header_timeout_ms: 75_000,
         swap_eta_wait_ms: 5000,
+    }
+}
+
+fn terms() -> AnswerTerms {
+    AnswerTerms {
         vs_currency: "usdt".into(),
         precision: "full".into(),
         swap_matching_trigger_ms: 1000,
@@ -112,6 +116,7 @@ fn app(
     let (_stats_tx, stats_rx) = watch::channel(Arc::new(stats));
     let state = PriceApiState::new(
         &cfg(),
+        &terms(),
         QuoteInputs {
             prices,
             book: book_rx,
@@ -877,6 +882,7 @@ async fn readyz_waits_for_the_binance_market_check() {
     assert_eq!(r.status_code(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(r.json::<Value>()["error"], "not_ready");
     assert_eq!(r.headers().get("cache-control").unwrap(), "no-store");
+    assert_eq!(r.headers().get("retry-after").unwrap(), "1");
 
     let confirmed = PriceSnapshot::for_tests(&[(eth(), usdt(), "2", received(true))], &[], TTL);
     let h = serve(
@@ -1451,7 +1457,7 @@ async fn live_server(wait_ms: u64, stats: SettlementStats) -> Live {
             batches: depth_rx,
             prices: prices.clone(),
             stats: stats_rx.clone(),
-            fee_ppm: config.clearing_fee_ppm,
+            fee_ppm: terms().clearing_fee_ppm,
         },
         Arc::new(std::sync::Mutex::new(feed)),
         crate::quote_feed::source::Outputs {
@@ -1463,6 +1469,7 @@ async fn live_server(wait_ms: u64, stats: SettlementStats) -> Live {
     ));
     let state = PriceApiState::new(
         &config,
+        &terms(),
         QuoteInputs {
             prices,
             book: book_rx,

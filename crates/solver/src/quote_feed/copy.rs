@@ -90,6 +90,35 @@ impl Hello {
     }
 }
 
+/// Which of the copy's parts a frame changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Changed {
+    pub book: bool,
+    pub prices: bool,
+    pub remembered: bool,
+    pub stats: bool,
+}
+
+impl Changed {
+    pub fn all() -> Self {
+        Self {
+            book: true,
+            prices: true,
+            remembered: true,
+            stats: true,
+        }
+    }
+
+    fn of(state: &proto::State) -> Self {
+        Self {
+            book: false,
+            prices: state.markets.is_some() || !state.quotes.is_empty(),
+            remembered: !state.remembered.is_empty() || !state.forgotten.is_empty(),
+            stats: !state.settlements.is_empty() || state.executor_accepting.is_some(),
+        }
+    }
+}
+
 /// The book, prices, remembered prices and settlement times at `seq`.
 #[derive(Debug, Clone)]
 pub struct FeedCopy {
@@ -176,12 +205,12 @@ impl FeedCopy {
         Ok(())
     }
 
-    /// Apply `batch` (a [`proto::Batch`]) or check a heartbeat. A failed
-    /// batch may leave the copy half applied: drop it.
-    pub fn apply(&mut self, frame: &proto::Frame, arrival: Arrival) -> Result<(), CopyError> {
+    /// Apply `batch` (a [`proto::Batch`]) or check a heartbeat; what changed.
+    /// A failed batch may leave the copy half applied: drop it.
+    pub fn apply(&mut self, frame: &proto::Frame, arrival: Arrival) -> Result<Changed, CopyError> {
         match frame.kind.as_ref() {
             Some(Kind::Batch(batch)) => self.apply_batch(batch, arrival),
-            Some(Kind::Heartbeat(beat)) if beat.seq == self.seq => Ok(()),
+            Some(Kind::Heartbeat(beat)) if beat.seq == self.seq => Ok(Changed::default()),
             Some(Kind::Heartbeat(beat)) => Err(CopyError::Gap {
                 have: self.seq,
                 got: beat.seq,
@@ -192,8 +221,12 @@ impl FeedCopy {
         }
     }
 
-    fn apply_batch(&mut self, batch: &proto::Batch, arrival: Arrival) -> Result<(), CopyError> {
-        if batch.from_seq != self.seq + 1 || batch.to_seq < batch.from_seq {
+    fn apply_batch(
+        &mut self,
+        batch: &proto::Batch,
+        arrival: Arrival,
+    ) -> Result<Changed, CopyError> {
+        if self.seq.checked_add(1) != Some(batch.from_seq) || batch.to_seq < batch.from_seq {
             return Err(CopyError::Gap {
                 have: self.seq,
                 got: batch.from_seq,
@@ -218,11 +251,15 @@ impl FeedCopy {
         if applied.mismatched > 0 {
             return Err(CopyError::Mismatch);
         }
+        let mut changed = Changed::default();
         if let Some(state) = &batch.state {
             self.apply_state(state, arrival)?;
+            changed = Changed::of(state);
         }
+        changed.book =
+            !batch.live.is_empty() || !batch.gone.is_empty() || !batch.digests.is_empty();
         self.seq = batch.to_seq;
-        Ok(())
+        Ok(changed)
     }
 }
 

@@ -204,6 +204,11 @@ impl FeedState {
         &self.book
     }
 
+    #[cfg(test)]
+    pub(crate) fn remembered(&self) -> &RememberedPrices {
+        &self.remembered
+    }
+
     /// Name `batch`'s orders by feed number: a new number for an order not
     /// held, the held one's for a state of it, and the held one's (forgotten
     /// after) for its `Gone`.

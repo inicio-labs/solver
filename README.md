@@ -177,7 +177,7 @@ Deploy and rollback order for later schema changes is in
 | `binance_symbol` | — | Approved Binance Spot symbol of the direct X/Y market (e.g. `"ETHUSDT"`); needs both asset codes. Without it the pair never clears internally. Orientation comes from Binance's listing. |
 | `band_bps` | — | Bounded clearing price ([ADR 0007](docs/adr/0007-bounded-clearing-price.md)): the batch price may move up to this many basis points either side of the Binance mid, to the price that trades the most volume (then the one closest to the mid). Default `0` clears at the mid. At most `100`. The price API quotes with the same rule ([price API](docs/price-api.md#pairs-with-a-price-band)). |
 | `reference_amount` | with a band | The size `/v2/pair-price` quotes at on a pair with a band: a decimal number of whole `asset_y` tokens, e.g. `"0.004"` ETH for about $10. Required when `band_bps` is above `0`. |
-| `quote_ttl_ms` | — | This pair's quote freshness in milliseconds, 1 to 60,000; without it `binance.quote_ttl_ms`. The matcher and the price API both use it. |
+| `quote_ttl_ms` | — | This pair's quote freshness in milliseconds, 1 to 300,000; without it `binance.quote_ttl_ms`. The matcher and the price API both use it. |
 
 ### `[engine]`
 | Field | Req | Default | Description |
@@ -207,7 +207,7 @@ than `quote_ttl_ms`; the price API applies the same TTL.
 
 | Field | Req | Default | Description |
 |---|---|---|---|
-| `quote_ttl_ms` | ✅ | — | A quote is usable — for clearing, swap guidance and wallet prices alike — while `now − received_at < quote_ttl_ms` (local receipt time). At most `60000`: the TTL is what pauses clearing when both readers stall. |
+| `quote_ttl_ms` | ✅ | — | A quote is usable — for clearing, swap guidance and wallet prices alike — while `now − received_at < quote_ttl_ms` (local receipt time). At most `300000`: the TTL is what pauses clearing when both readers stall. |
 | `max_spread_bps` | ✅ | — | Widest accepted spread `10_000 × (ask − bid) / mid`, inclusive. A wider or crossed quote makes the symbol invalid until a newer valid one. |
 | `min_notional` | — | unset | Least displayed notional (`quantity × price`, in the symbol's quote asset, e.g. `"5000"`) on each side of a quote; a thinner side makes the quote invalid, so a one-lot top of book cannot set the price. Unset accepts any positive size. |
 | `stream_endpoints` | — | `["wss://data-stream.binance.vision:443", "wss://stream.binance.com:443"]` | Stream base URLs (scheme and host only) of the two readers; logs and metrics name each reader by its endpoint. Different endpoints by default, so one endpoint failing does not take out both readers. Binance refuses some regions on the main endpoint (observed for the US); there, point both readers at the market-data endpoint. Plaintext `ws://` is accepted for loopback hosts only. |

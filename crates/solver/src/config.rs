@@ -21,9 +21,10 @@ use crate::types::TokenId;
 /// Binance's limit on stream connection attempts per 5 minutes per client IP;
 /// exceeding it gets the IP rate limited, then banned.
 const BINANCE_CONNECTION_ATTEMPT_LIMIT: usize = 300;
-/// The TTL is what pauses clearing when both readers stall; a typo that makes
-/// it minutes long would clear at a frozen price.
-const MAX_QUOTE_TTL: Duration = Duration::from_secs(60);
+/// The TTL is what pauses clearing when both readers stall. Five minutes lets
+/// a quiet market (PAXG on a weekend) keep its price between updates; a typo
+/// that makes it longer would clear at a frozen price.
+const MAX_QUOTE_TTL: Duration = Duration::from_secs(300);
 /// A pair's band is a few tens of basis points; above 1% a typo would let a
 /// batch clear far from the market.
 const MAX_BAND_BPS: u16 = 100;
@@ -1010,8 +1011,8 @@ mod tests {
         accepted(|c| band(c, MAX_BAND_BPS));
         let wide = check(|c| band(c, MAX_BAND_BPS + 1));
         assert!(wide.contains("band_bps must be at most 100"), "{wide}");
-        accepted(|c| c.pairs[0].quote_ttl_ms = Some(60_000));
-        for bad in [0, 60_001] {
+        accepted(|c| c.pairs[0].quote_ttl_ms = Some(300_000));
+        for bad in [0, 300_001] {
             let error = check(|c| c.pairs[0].quote_ttl_ms = Some(bad));
             assert!(error.contains("quote_ttl_ms must be between 1"), "{error}");
         }

@@ -66,7 +66,7 @@ impl Default for FeedSettings {
     }
 }
 
-/// The public API's limits, as `engine.price_query_*` on the solver.
+/// The public API's limits.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ApiSettings {

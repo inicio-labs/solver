@@ -212,13 +212,9 @@ fn append_health_metrics(body: &mut String, last_sync_unix_seconds: u64) {
          solver_matcher_tick_duration_seconds_sum {tick_sum}\n\
          solver_matcher_tick_duration_seconds_count {ticks_timed}"
     );
-    let (open, refused, cap) = crate::price_api::connection_counts();
     let _ = writeln!(
         body,
-        "solver_price_api_open_connections {open}\n\
-         solver_price_api_refused_connections_total {refused}\n\
-         solver_price_api_max_connections {cap}\n\
-         solver_price_mirror_backlog {}\n\
+        "solver_price_mirror_backlog {}\n\
          solver_price_mirror_digest_mismatches_total {}",
         crate::book_feed::backlog(),
         crate::book_feed::digest_mismatches()
@@ -251,7 +247,6 @@ fn append_health_metrics(body: &mut String, last_sync_unix_seconds: u64) {
         );
     }
     crate::quote_feed::source::metrics::render(body);
-    crate::price_api::request_metrics::render("solver_price_api", body);
     let _ = writeln!(
         body,
         "solver_build_info{{version=\"{}\",commit=\"{}\"}} 1",
@@ -668,10 +663,11 @@ mod tests {
         );
         assert!(body.contains("solver_matcher_tick_duration_seconds_bucket{le=\"0.001\"} "));
         assert!(body.contains("solver_matcher_tick_duration_seconds_bucket{le=\"5\"} "));
+        assert!(
+            !body.contains("solver_price_api_"),
+            "the solver serves no price API"
+        );
         for name in [
-            "solver_price_api_open_connections ",
-            "solver_price_api_refused_connections_total ",
-            "solver_price_api_max_connections ",
             "solver_price_mirror_backlog ",
             "solver_price_mirror_digest_mismatches_total ",
         ] {

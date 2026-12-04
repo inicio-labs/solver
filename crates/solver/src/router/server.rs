@@ -1,7 +1,7 @@
 //! Websocket RFQ server thread. Allow-listed DEXes connect, post standing
 //! quotes (→ `quotes_tx`, read by the matcher), and receive note handovers
 //! (← `route_rx`, produced by the matcher). Runs on its own OS thread with a
-//! multi-thread runtime, mirroring `spawn_price_api_thread`. Thin transport:
+//! multi-thread runtime, as the price API's `spawn_api_thread` does. Thin transport:
 //! selection runs against the shared book in `router::routing`, not here.
 
 use anyhow::{anyhow, Context, Result};

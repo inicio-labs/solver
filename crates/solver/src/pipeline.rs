@@ -175,7 +175,7 @@ pub struct PipelineChannels {
     pub prices_tx: watch::Sender<Arc<PriceSnapshot>>,
     pub prices_rx: watch::Receiver<Arc<PriceSnapshot>>,
     /// The active book, one batch per finished matcher step (matcher → the
-    /// price API's book copy); see [`crate::book_feed`].
+    /// quote feed thread's copy); see [`crate::book_feed`].
     pub feed_tx: mpsc::UnboundedSender<BookBatch>,
     pub feed_rx: mpsc::UnboundedReceiver<BookBatch>,
     /// Settlement times and whether the executor takes batches (executor →
@@ -191,12 +191,12 @@ pub struct PipelineChannels {
 pub fn create_channels() -> PipelineChannels {
     let (book_tx, book_rx) = mpsc::channel::<BookUpdate>(PIPELINE_CHANNEL_BUF);
     let (prices_tx, prices_rx) = watch::channel(Arc::new(PriceSnapshot::default()));
-    // Two separate swap-eta feeds, one per producer: the matcher sends each
-    // change to its active book; the executor publishes settlement durations
-    // and whether it takes batches. Both are read on the price API's thread.
-    // The depth feed is unbounded so the matcher never waits on or drops a
-    // change: it only sends what its index already did, and the price API's
-    // mirror drains it (see `price_api::mirror_depth`).
+    // Two separate feeds, one per producer: the matcher sends each change to
+    // its active book; the executor publishes settlement durations and
+    // whether it takes batches. Both are read on the quote feed's thread. The
+    // book feed is unbounded so the matcher never waits on or drops a change:
+    // it only sends what its index already did, and the quote feed thread
+    // drains it (see `quote_feed::source`).
     let (feed_tx, feed_rx) = mpsc::unbounded_channel::<BookBatch>();
     let (stats_tx, stats_rx) =
         watch::channel::<Arc<SettlementStats>>(Arc::new(SettlementStats::new()));

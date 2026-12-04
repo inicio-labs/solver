@@ -712,7 +712,7 @@ async fn book_changes_are_not_delayed_by_price_rounds() {
             fee_ppm: 0,
         },
         state,
-        Outputs { book, remembered },
+        Some(Outputs { book, remembered }),
         watch::channel(0).0,
         CancellationToken::new(),
     ));

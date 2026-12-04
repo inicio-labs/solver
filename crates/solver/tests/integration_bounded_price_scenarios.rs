@@ -102,7 +102,14 @@ struct Qa {
     executor_store: String,
     ingest_store: String,
     binance: mock_binance::MockThread,
+    /// The quote host's public API port; the solver sends its feed to it.
     port: u16,
+    feed_port: u16,
+    /// The quote host's metrics page: `start` waits there for the new
+    /// solver's session to be synced.
+    metrics_port: u16,
+    _quote_host: tokio_util::sync::DropGuard,
+    quote_host_task: tokio::task::JoinHandle<Result<()>>,
     solver: Option<(CancellationToken, tokio::task::JoinHandle<Result<()>>)>,
     _temps: (TempDir, TempDir),
 }
@@ -150,6 +157,17 @@ impl Qa {
             executor_store: solver_store.clone(),
             keystore: solver_keystore.clone(),
         });
+        // The quote host the price API answers from (docs/quote-host.md).
+        let (port, feed_port, metrics_port) = (free_port(), free_port(), free_port());
+        let host: solver::quote_feed::host::HostConfig = toml::from_str(&format!(
+            "network = \"test\"\n\
+             [feed]\nlisten = \"127.0.0.1:{feed_port}\"\n\
+             [api]\nlisten = \"127.0.0.1:{port}\"\nswap_eta_wait_ms = 0\n\
+             [metrics]\nlisten = \"127.0.0.1:{metrics_port}\"\n"
+        ))?;
+        let quote_host = CancellationToken::new();
+        let quote_host_task =
+            tokio::spawn(solver::quote_feed::host::run_host(host, quote_host.clone()));
         let mut qa = Self {
             pg,
             rpc,
@@ -163,7 +181,11 @@ impl Qa {
             executor_store: solver_store.to_string_lossy().into_owned(),
             ingest_store: ingest.to_string_lossy().into_owned(),
             binance: mock_binance::MockThread::start(markets(), Default::default()),
-            port: free_port(),
+            port,
+            feed_port,
+            metrics_port,
+            _quote_host: quote_host.drop_guard(),
+            quote_host_task,
             solver: None,
             _temps: (user_temp, solver_temp),
         };
@@ -268,7 +290,6 @@ impl Qa {
         }
         let mut engine = common::engine_config();
         engine.clearing_fee_ppm = fee_ppm;
-        engine.price_query_port = self.port;
         SolverConfig {
             rpc: RpcConfig {
                 endpoint: "http://unused".into(),
@@ -294,13 +315,18 @@ impl Qa {
                 retry_max: Duration::from_millis(500),
                 ..Default::default()
             },
-            quote_feed: Default::default(),
+            quote_feed: solver::config::QuoteFeedConfig {
+                enabled: true,
+                endpoints: vec![format!("127.0.0.1:{}", self.feed_port)],
+                network: "test".into(),
+            },
         }
     }
 
     /// Start the solver; wait until its price API answers and `active`
     /// orders are live in the book.
     async fn start(&mut self, config: SolverConfig, active: i64) -> Result<()> {
+        let sessions_before = self.host_metric("quote_feed_sessions_total").await?;
         let cancel = CancellationToken::new();
         let (factory, id, token) = (self.factory.clone(), self.solver_id, cancel.clone());
         let handle =
@@ -309,6 +335,19 @@ impl Qa {
             );
         self.solver = Some((cancel, handle));
         let started = Instant::now();
+        // This solver's session synced on the quote host: from here on every
+        // answer is from its copy, and a `not_ready` is a failure.
+        while self.host_metric("quote_feed_sessions_total").await? <= sessions_before
+            || self.host_metric("quote_feed_phase").await? != 2
+        {
+            if self.solver_stopped() {
+                bail!("solver stopped during startup");
+            }
+            if started.elapsed() > Duration::from_secs(120) {
+                bail!("the quote host did not sync the new solver's feed");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         while self.pair_price(self.eth, self.usdc).await.is_err() {
             if self.solver_stopped() {
                 bail!("solver stopped during startup");
@@ -354,7 +393,24 @@ impl Qa {
             .is_none_or(|(_, handle)| handle.is_finished())
     }
 
+    /// A number on the quote host's metrics page (0 while it is absent).
+    async fn host_metric(&self, name: &str) -> Result<i64> {
+        let page = reqwest::get(format!("http://127.0.0.1:{}/metrics", self.metrics_port))
+            .await?
+            .text()
+            .await?;
+        Ok(page
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(' ')?.parse().ok())
+            .unwrap_or(0))
+    }
+
+    /// A quote host answer. `start` waited for the solver's feed to sync, so
+    /// `not_ready` (a resync, a stall) fails like any other error.
     async fn get(&self, path: &str) -> Result<Value> {
+        if self.quote_host_task.is_finished() {
+            bail!("the quote host stopped");
+        }
         let response = reqwest::get(format!("http://127.0.0.1:{}{path}", self.port)).await?;
         let status = response.status();
         let body: Value = serde_json::from_str(&response.text().await?)?;

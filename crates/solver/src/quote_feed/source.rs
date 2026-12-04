@@ -5,9 +5,9 @@
 //! time arrives) it applies what arrived to [`FeedState`]: its copy of the
 //! book, keyed by feed numbers instead of note IDs, the latest prices, the
 //! remembered makers' prices (worked out here, on the solver's clock) and the
-//! settlement times. It publishes the book and the remembered prices to the
-//! in-process price API, and marks what changed for every quote host
-//! connection.
+//! settlement times, and marks what changed for every quote host connection
+//! (a test can also have it publish the book and remembered prices, to run
+//! a price API on the solver's own state).
 //!
 //! Each configured endpoint has a writer: it connects, sends a `Hello` and a
 //! snapshot, then whenever a round changed something one `Batch` with the
@@ -39,7 +39,7 @@ use crate::price::PriceSnapshot;
 use crate::price_api::remember_prices;
 use crate::swap_eta::{RememberedPrices, SettlementStats};
 
-/// Book changes are applied at most this often (the in-process mirror's old
+/// Book changes are applied at most this often (the old in-process mirror's
 /// pace); a change arriving later than this after the last one is applied
 /// at once.
 pub(crate) const ROUND_INTERVAL: Duration = Duration::from_millis(250);
@@ -135,7 +135,8 @@ impl Touched {
     }
 }
 
-/// What a round changed for the in-process price API.
+/// What a round changed, for a price API on the solver's own state (tests)
+/// and the writers.
 #[derive(Debug, Default)]
 pub(crate) struct Round {
     /// The new book and remembered prices, when the book changed.
@@ -578,7 +579,8 @@ pub struct Inputs {
     pub fee_ppm: u32,
 }
 
-/// What the in-process price API reads.
+/// Where a round's book levels and remembered prices are published, for a
+/// price API answering from the solver's own state (tests).
 pub struct Outputs {
     pub book: watch::Sender<Arc<SwapBookSnapshot>>,
     pub remembered: watch::Sender<Arc<RememberedPrices>>,
@@ -589,7 +591,7 @@ pub struct Outputs {
 pub(crate) async fn run_rounds(
     mut inputs: Inputs,
     state: Arc<Mutex<FeedState>>,
-    outputs: Outputs,
+    outputs: Option<Outputs>,
     seq_tx: watch::Sender<u64>,
     cancel: CancellationToken,
 ) {
@@ -640,11 +642,14 @@ pub(crate) async fn run_rounds(
             (round, state.seq())
         };
         if let Some((remembered, book)) = round.published {
-            // The remembered prices first: a handler reading the book first
-            // never sees older ones.
-            outputs.remembered.send_replace(remembered);
-            outputs.book.send_replace(book);
-            // Counted once quotes can see them: the backlog is what they miss.
+            if let Some(outputs) = &outputs {
+                // The remembered prices first: a handler reading the book
+                // first never sees older ones.
+                outputs.remembered.send_replace(remembered);
+                outputs.book.send_replace(book);
+            }
+            // Counted once frames can carry them: the backlog is what the
+            // copy still misses.
             lock(&state).publish_applied();
         }
         if round.advanced {
@@ -919,11 +924,31 @@ pub struct Sending {
 
 /// Start the feed thread. It runs until the matcher stops or `cancel`
 /// fires, outside the solver's shutdown join: nothing waits for it. Without
-/// `sending` it sends nothing and only keeps the in-process API's copy.
+/// `sending` it sends nothing and only keeps its copy (and the backlog gauge).
 pub fn spawn_feed_thread(
     sending: Option<Sending>,
     inputs: Inputs,
+    cancel: CancellationToken,
+) -> io::Result<()> {
+    spawn(sending, inputs, None, cancel)
+}
+
+/// [`spawn_feed_thread`], also publishing the copy's book and remembered
+/// prices to `outputs` (tests that read them).
+#[cfg(test)]
+pub(crate) fn spawn_feed_thread_with(
+    sending: Option<Sending>,
+    inputs: Inputs,
     outputs: Outputs,
+    cancel: CancellationToken,
+) -> io::Result<()> {
+    spawn(sending, inputs, Some(outputs), cancel)
+}
+
+fn spawn(
+    sending: Option<Sending>,
+    inputs: Inputs,
+    outputs: Option<Outputs>,
     cancel: CancellationToken,
 ) -> io::Result<()> {
     let sending = sending.map(|sending| (sending.endpoints, sending.session.hello()));
@@ -1014,7 +1039,7 @@ pub(crate) mod metrics {
     static UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     /// Marks the round loop up while it lives; a panic or exit marks it down
-    /// (the in-process copy then stops moving, and quote hosts go stale).
+    /// (the book copy then stops moving, and quote hosts go stale).
     pub(super) struct Up;
 
     impl Up {

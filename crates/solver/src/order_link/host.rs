@@ -19,6 +19,14 @@ use super::proto::{self, link_frame::Kind};
 use super::{frame, HEARTBEAT, MAX_FRAME_BYTES, PROTOCOL, SILENCE};
 use crate::quote_feed::wire::{self, Decoder};
 
+/// Whether any order link is up in this process, for `/metrics`.
+static LINKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether an order link is up, for `quote_order_link_linked`.
+pub fn linked_now() -> bool {
+    LINKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Requests waiting for an answer at once, over all wallets.
 const PENDING_MAX: usize = 256;
 /// Frames waiting to be written to the solver.
@@ -255,6 +263,7 @@ impl OrderLink {
             state.pending.retain(|_, (link, _)| *link != old.connection);
         }
         state.session = Some((hello.owner_epoch, hello.nonce));
+        LINKED.store(true, std::sync::atomic::Ordering::Relaxed);
         state.current = Some(Current {
             connection,
             outbox,
@@ -280,6 +289,7 @@ impl OrderLink {
             .is_some_and(|c| c.connection == connection)
         {
             state.current = None;
+            LINKED.store(false, std::sync::atomic::Ordering::Relaxed);
             state.pending.retain(|_, (link, _)| *link != connection);
         }
     }

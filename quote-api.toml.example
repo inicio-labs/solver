@@ -26,3 +26,14 @@ listen = "0.0.0.0:8080"
 [metrics]
 # /metrics and /livez for the operator. Keep it private.
 listen = "127.0.0.1:9100"
+
+# Wallet orders (docs/wallet-orders.md): the order link listener and the node
+# the door asks "is this note in a block?". Off by default.
+[orders]
+enabled = false
+listen = "0.0.0.0:7072"    # private; the solver connects here (7073 on green)
+max_connections = 2
+
+[node]
+endpoint = ""              # the Miden node's RPC URL; needed when [orders] is on
+timeout_ms = 2000

@@ -179,3 +179,5 @@ max_spread_bps = 50
 # enabled = false                     # kill switch: false sends nothing
 # endpoints = ["quote-feed.internal:7070"]   # one or two name:port, resolved on every connect
 # network = "testnet"                 # a quote host refuses a feed for another network
+# orders = false                      # wallet orders (docs/wallet-orders.md): needs enabled
+# orders_endpoints = ["quote-feed.internal:7072", "quote-feed.internal:7073"]   # the slots' order link listeners

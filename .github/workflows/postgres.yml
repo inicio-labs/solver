@@ -52,7 +52,7 @@ jobs:
             crates/solver/src/matcher/clearing_book/bounded_price.rs \
             crates/solver/src/matcher/clearing_book/bounded_price/tests.rs \
             crates/solver/src/matcher/clearing_book/metrics_cost.rs \
-            crates/solver/src/wallet_order/*.rs \
+            crates/solver/src/wallet_order/*.rs crates/solver/src/order_link/*.rs \
             crates/solver/src/obs.rs crates/solver/src/clearing/{bounded,math,mod,order,types}.rs \
             crates/solver/src/price/{mod,precision}.rs crates/solver/src/price/binance/*.rs \
             crates/solver/src/price/binance/feed/tests.rs crates/mock-binance/src/*.rs \
@@ -61,7 +61,7 @@ jobs:
             crates/solver/src/quote_feed/*.rs crates/solver/src/quote_feed/*/tests.rs \
             crates/solver/src/price_api/tests.rs crates/solver/src/start.rs \
             crates/solver/tests/common/{mod,maker,node_like}.rs crates/solver/tests/local_node_018.rs \
-            crates/solver/tests/integration_{already_consumed,bounded_price,bounded_price_scenarios,maker_gateway,partial_fill,post_commit_kill,startup_failure,three_user_direct,unpriced_direct}.rs \
+            crates/solver/tests/integration_{already_consumed,bounded_price,bounded_price_scenarios,maker_gateway,partial_fill,post_commit_kill,startup_failure,three_user_direct,unpriced_direct,wallet_orders}.rs \
             crates/e2e/src/{artifacts,provision,run}.rs src/main.rs crates/solver/build.rs \
             crates/quote-api/src/main.rs crates/quote-api/src/bin/quote-shadow.rs
       - name: Compile workspace
@@ -103,6 +103,10 @@ jobs:
       # notes like a real one: the baseline for orders live at accept.
       - name: Maker gateway integration
         run: cargo test -p solver --test integration_maker_gateway --locked -- --ignored --test-threads=1
+      # A private wallet order through the order link, half filled; its
+      # reclaimed private remainder is retired by the executor.
+      - name: Wallet order integration
+        run: cargo test -p solver --test integration_wallet_orders --locked -- --ignored
 
   production-binary:
     runs-on: ubuntu-latest

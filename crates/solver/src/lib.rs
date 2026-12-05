@@ -10,6 +10,7 @@ pub mod matcher;
 pub mod matching;
 pub mod obs;
 pub mod order;
+pub mod order_link;
 pub mod pipeline;
 pub mod price;
 pub mod price_api;

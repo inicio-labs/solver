@@ -35,6 +35,8 @@ pub enum Retry {
     PairNotTraded,
     /// The solver could not finish the request (node or database trouble).
     Unavailable,
+    /// Too many wallet orders are waiting for ingest.
+    Busy,
 }
 
 /// The solver's answer for one wallet order.

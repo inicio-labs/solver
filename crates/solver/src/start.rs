@@ -371,6 +371,18 @@ pub async fn start(
     //     startup failure surfaces at the gate below instead of dying silently
     //     in a detached thread. The thread bodies live next to the code they
     //     run — `crate::ingest` / `crate::executor`.
+    // Wallet orders (docs/wallet-orders.md): ingest's door, opened by the
+    // order link once ingest is ready.
+    let (door, door_tx) = if config.quote_feed.orders {
+        let (door_tx, requests) = tokio::sync::mpsc::channel(crate::order_link::DOOR_QUEUE);
+        let traded = market_plan.clearing_pairs().collect();
+        (
+            Some(crate::wallet_order::door::Door { requests, traded }),
+            Some(door_tx),
+        )
+    } else {
+        (None, None)
+    };
     let (ingest_thread, ingest_ready_rx) = crate::ingest::spawn_ingest_thread(
         factory.clone(),
         db_pool.clone(),
@@ -381,7 +393,7 @@ pub async fn start(
         last_sync_handle,
         solver_id,
         clearing_bootstrap,
-        None,
+        door,
     )?;
     // Finish durable-note recovery and book hydration before the executor can
     // confirm/reactivate attempts. This prevents a stale startup snapshot from
@@ -394,6 +406,25 @@ pub async fn start(
     if let Err(error) = ingest_ready {
         let error = error.context("ingest startup recovery failed");
         return Err(abort_startup(&cancel, threads, error).await);
+    }
+    // 11b. ORDER LINK THREAD (docs/wallet-orders.md): dials the quote hosts'
+    //      order listeners and feeds wallet orders to ingest's door. Outside
+    //      the shutdown join: nothing a quote host does can stop the solver.
+    if let Some(door_tx) = door_tx {
+        let linked = start_order_link(
+            &factory,
+            &config,
+            db_pool.owner_epoch(),
+            solver_id,
+            door_tx,
+            &cancel,
+        )
+        .await;
+        if let Err(error) = linked {
+            return Err(
+                abort_startup(&cancel, threads, error.context("start the order link")).await,
+            );
+        }
     }
     let spawned = crate::executor::spawn_executor_thread(
         factory.clone(),
@@ -741,4 +772,41 @@ fn answer_terms(config: &SolverConfig) -> crate::price_api::AnswerTerms {
         swap_offmarket_tolerance_bps: config.engine.swap_offmarket_tolerance_bps,
         clearing_fee_ppm: config.engine.clearing_fee_ppm,
     }
+}
+
+/// Start the order link thread: its hello names this network's genesis block
+/// so the quote host can check its own node against it.
+async fn start_order_link(
+    factory: &Arc<dyn ClientFactory>,
+    config: &SolverConfig,
+    owner_epoch: i64,
+    solver_id: AccountId,
+    door: tokio::sync::mpsc::Sender<crate::wallet_order::door::DoorRequest>,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    use miden_protocol::crypto::utils::Serializable;
+    let (genesis, _) = factory
+        .rpc()?
+        .get_block_header_by_number(Some(miden_protocol::block::BlockNumber::GENESIS), false)
+        .await
+        .context("read the genesis block")?;
+    let hello = crate::order_link::proto::LinkHello {
+        protocol: crate::order_link::PROTOCOL,
+        network: config.quote_feed.network.clone(),
+        owner_epoch: u64::try_from(owner_epoch).unwrap_or(0),
+        nonce: rand::random(),
+        build: crate::obs::build_id(),
+        genesis: genesis.commitment().to_bytes(),
+        solver_account: <[u8; 15]>::from(solver_id).to_vec(),
+    };
+    crate::order_link::solver::spawn_order_link_thread(
+        crate::order_link::solver::Linking {
+            endpoints: config.quote_feed.orders_endpoints.clone(),
+            hello,
+            solver_id,
+            door,
+        },
+        cancel.clone(),
+    )?;
+    Ok(())
 }

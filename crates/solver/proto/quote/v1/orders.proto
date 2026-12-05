@@ -1,0 +1,61 @@
+// The order link (docs/wallet-orders.md): wallet orders from a quote host to
+// the solver, on a connection the SOLVER opens (like the feed). Each message
+// is framed like the feed: a 4-byte big-endian length, then the bytes.
+syntax = "proto3";
+
+package solver.quote.orders.v1;
+
+message LinkFrame {
+  oneof kind {
+    LinkHello hello = 1;
+    NoteRequest request = 2;
+    NoteAnswer answer = 3;
+    LinkHeartbeat heartbeat = 4;
+  }
+}
+
+// The solver's first frame. The quote host keeps one link, under the feed's
+// session rule (a lower owner epoch is refused while the current session is
+// alive).
+message LinkHello {
+  uint32 protocol = 1;
+  string network = 2;
+  uint64 owner_epoch = 3;
+  uint64 nonce = 4;
+  string build = 5;
+  // The network's genesis block commitment; the quote host checks its own
+  // node against it.
+  bytes genesis = 6;
+  // The solver's account (15 bytes): the quote host's note check refuses
+  // the solver's own orders and runs the fill model with it.
+  bytes solver_account = 7;
+}
+
+// One wallet order. `wait_ms`: how long the quote host waits for the answer;
+// the solver skips a request it cannot answer in time.
+message NoteRequest {
+  uint64 number = 1;
+  bytes note = 2;
+  uint32 wait_ms = 3;
+}
+
+message NoteAnswer {
+  enum State {
+    STATE_UNSPECIFIED = 0;
+    LIVE = 1;
+    SETTLING = 2;
+    DONE = 3;
+    INVALID = 4;
+    RETRY = 5;
+  }
+  uint64 number = 1;
+  // Set once the note parsed.
+  bytes note_id = 2;
+  State state = 3;
+  // A fixed code for INVALID and RETRY.
+  string reason = 4;
+  uint32 retry_after_ms = 5;
+}
+
+// Both ways, every second; five quiet seconds end the link.
+message LinkHeartbeat {}

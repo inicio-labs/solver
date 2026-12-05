@@ -40,6 +40,29 @@ pub struct HostConfig {
     pub api: ApiSettings,
     #[serde(default)]
     pub metrics: MetricsSettings,
+    #[serde(default)]
+    pub orders: OrdersSettings,
+}
+
+/// `[orders]`: the order link listener (docs/wallet-orders.md). Off by
+/// default.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct OrdersSettings {
+    pub enabled: bool,
+    /// Where the solver's order link connects (keep it private).
+    pub listen: String,
+    pub max_connections: usize,
+}
+
+impl Default for OrdersSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen: "0.0.0.0:7072".into(),
+            max_connections: 2,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -167,6 +190,7 @@ impl HostConfig {
             ("feed.listen", &self.feed.listen),
             ("api.listen", &self.api.listen),
             ("metrics.listen", &self.metrics.listen),
+            ("orders.listen", &self.orders.listen),
         ] {
             listen
                 .parse::<SocketAddr>()
@@ -207,6 +231,8 @@ pub struct HostParts {
     pub outputs: SyncOutputs,
     pub state: PriceApiState,
     pub health: Arc<FeedHealth>,
+    /// The order link; served only when `[orders]` is on.
+    pub orders: crate::order_link::host::OrderLink,
 }
 
 /// Wire the sync loop's outputs to a price API state answering from them.
@@ -239,6 +265,7 @@ pub fn host_parts(config: &HostConfig) -> Result<HostParts> {
         },
         state,
         health,
+        orders: crate::order_link::host::OrderLink::default(),
     })
 }
 
@@ -329,6 +356,17 @@ pub async fn run_host(config: HostConfig, cancel: CancellationToken) -> Result<(
                 .await
         }
     });
+    if config.orders.enabled {
+        let addr: SocketAddr = config.orders.listen.parse().context("orders.listen")?;
+        let listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("bind the order link on {addr}"))?;
+        tracing::info!(orders = %addr, "order link listening");
+        let link = parts.orders.clone();
+        let (network, max) = (config.network.clone(), config.orders.max_connections);
+        let cancel = cancel.clone();
+        tokio::spawn(async move { link.serve(listener, network, max, cancel).await });
+    }
     let watchdog = tokio::spawn(watchdog::run(Arc::clone(&parts.health), cancel.clone()));
     let sync = tokio::spawn(run_sync(
         feed_listener,

@@ -44,22 +44,42 @@ pub enum WireError {
 }
 
 /// Append `frame` to `out`: its length (4 bytes, big-endian), then its bytes.
-pub fn encode(frame: &proto::Frame, out: &mut Vec<u8>) {
+/// The order link (`crate::order_link`) frames its messages the same way.
+pub fn encode<M: Message>(frame: &M, out: &mut Vec<u8>) {
     let len = frame.encoded_len();
     out.reserve(4 + len);
     out.extend_from_slice(&(len as u32).to_be_bytes());
     frame.encode(out).expect("a Vec grows to hold any message");
 }
 
-/// Reads frames out of the bytes received so far.
-#[derive(Debug, Default)]
-pub struct Decoder {
+/// Reads frames of `M` out of the bytes received so far.
+#[derive(Debug)]
+pub struct Decoder<M = proto::Frame> {
     buf: Vec<u8>,
     /// Where the unread bytes start.
     at: usize,
+    /// The longest frame accepted.
+    max: usize,
+    frame: std::marker::PhantomData<M>,
 }
 
-impl Decoder {
+impl Default for Decoder<proto::Frame> {
+    fn default() -> Self {
+        Self::with_limit(MAX_FRAME_BYTES)
+    }
+}
+
+impl<M: Message + Default> Decoder<M> {
+    /// A decoder refusing frames longer than `max` bytes.
+    pub fn with_limit(max: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            at: 0,
+            max,
+            frame: std::marker::PhantomData,
+        }
+    }
+
     pub fn push(&mut self, bytes: &[u8]) {
         if self.at > 0 && self.at == self.buf.len() {
             self.buf.clear();
@@ -69,20 +89,19 @@ impl Decoder {
     }
 
     /// The next whole frame, if one has arrived.
-    pub fn next_frame(&mut self) -> Result<Option<proto::Frame>, WireError> {
+    pub fn next_frame(&mut self) -> Result<Option<M>, WireError> {
         let unread = &self.buf[self.at..];
         let Some(prefix) = unread.get(..4) else {
             return Ok(None);
         };
         let len = u32::from_be_bytes(prefix.try_into().expect("four bytes")) as usize;
-        if len > MAX_FRAME_BYTES {
+        if len > self.max {
             return Err(WireError::TooLong(len));
         }
         let Some(body) = unread.get(4..4 + len) else {
             return Ok(None);
         };
-        let frame =
-            proto::Frame::decode(body).map_err(|error| WireError::Decode(error.to_string()))?;
+        let frame = M::decode(body).map_err(|error| WireError::Decode(error.to_string()))?;
         self.at += 4 + len;
         // Keep the buffer from growing with what was read.
         if self.at > (1 << 20) && self.at * 2 > self.buf.len() {

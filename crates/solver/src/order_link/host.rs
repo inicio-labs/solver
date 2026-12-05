@@ -22,9 +22,15 @@ use crate::quote_feed::wire::{self, Decoder};
 /// Whether any order link is up in this process, for `/metrics`.
 static LINKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether an order link is up, for `quote_order_link_linked`.
-pub fn linked_now() -> bool {
-    LINKED.load(std::sync::atomic::Ordering::Relaxed)
+/// Whether this process serves the order link (`[orders]` on).
+static SERVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `quote_order_link_linked`: `None` while no order link is served, so the
+/// alert on it stays quiet with `[orders]` off.
+pub fn linked_now() -> Option<bool> {
+    SERVING
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .then(|| LINKED.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Requests waiting for an answer at once, over all wallets.
@@ -139,6 +145,7 @@ impl OrderLink {
         max_connections: usize,
         cancel: CancellationToken,
     ) {
+        SERVING.store(true, std::sync::atomic::Ordering::Relaxed);
         let slots = Arc::new(Semaphore::new(max_connections.max(1)));
         loop {
             let accepted = tokio::select! {

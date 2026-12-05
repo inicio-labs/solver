@@ -324,12 +324,13 @@ pub fn render_metrics(health: &FeedHealth, body: &mut String) {
          quote_api_refused_connections_total {refused}\n\
          quote_api_max_connections {cap}\n\
          quote_api_not_ready_total {}\n\
-         quote_process_start_time_seconds {:.3}\n\
-         quote_order_link_linked {}",
+         quote_process_start_time_seconds {:.3}",
         price_api::not_ready_count(),
-        process_start_time(),
-        u8::from(crate::order_link::host::linked_now())
+        process_start_time()
     );
+    if let Some(linked) = crate::order_link::host::linked_now() {
+        let _ = writeln!(body, "quote_order_link_linked {}", u8::from(linked));
+    }
     price_api::request_metrics::render("quote_api", body);
     if let Some(resident) = resident_bytes() {
         let _ = writeln!(body, "quote_process_resident_bytes {resident}");

@@ -80,11 +80,20 @@ mv -f "/opt/quote-api/$next/quote-api.new" "/opt/quote-api/$next/quote-api"
 systemctl enable "quote-api@$next"
 systemctl restart "quote-api@$next"
 
-# Synced and ready: the copy is checked and recent, and the public port answers.
+# Whether the slot takes wallet orders: `enabled = true` under `[orders]`.
+orders_on() {
+  awk '/^\[/ { section = $0 } section == "[orders]" && /^enabled *= *true/ { found = 1 } END { exit !found }' \
+    "/etc/quote-api/$1.toml"
+}
+
+# Synced and ready: the copy is checked and recent, the public port answers,
+# and, when the slot takes wallet orders, the solver's order link is up
+# (docs/wallet-orders.md): without it every order would answer 503.
 synced() {
   local page
   page=$(curl -fsS --max-time 5 "http://127.0.0.1:${metrics_port[$next]}/metrics") || return 1
   grep -qx 'quote_feed_phase 2' <<<"$page" \
+    && { ! orders_on "$next" || grep -qx 'quote_order_link_linked 1' <<<"$page"; } \
     && curl -fsS --max-time 5 -o /dev/null "http://127.0.0.1:${api_port[$next]}/readyz"
 }
 deadline=$((SECONDS + 120))

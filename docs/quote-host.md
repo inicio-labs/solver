@@ -191,6 +191,7 @@ While the solver is down, the quote host's alerts follow from it: let `SolverDow
 | `QuoteHostResyncing` | more than 3 resyncs an hour | `quote_feed_resyncs_total` by reason: `silent` = network, `gap`/`bad_frame` = a bug |
 | `QuoteHostOlderSolver` | an older solver process still sends | find and stop it (a solver that did not exit) |
 | `QuoteHostWrongFeed` | a feed of another network or wire version | the solver's `quote_feed.network` or a build mismatch |
+| `QuoteHostOrderLinkDown` | `[orders]` is on and no slot has the solver's order link for a minute: every wallet order answers 503 (docs/wallet-orders.md) | is the solver up with `quote_feed.orders`? Security group 7072-7073, the private name, the solver's log (`order link`) |
 | `QuoteHostLagging` | frames over a second late for 5 minutes | network, or the host is overloaded (CPU, `quote_process_resident_bytes`) |
 | `QuoteHostLagOutage` | frames over 3 s late for a minute: every quote answers `not_ready` | as `QuoteHostLagging`, now; `/readyz` fails after `feed.ready_stale_ms` and the load balancer has nowhere else to go |
 | `SolverDown` | the solver's metrics page does not answer, or nothing is scraped | the solver's own runbook; quotes follow |
@@ -198,3 +199,4 @@ While the solver is down, the quote host's alerts follow from it: let `SolverDow
 | `SolverQuoteFeedDown` | the solver has no quote host connected for 2 minutes | as `QuoteHostNotSynced`; the solver itself is unaffected |
 | `SolverQuoteFeedStalling` | connections stall (no write progress for 5 s), fail under a write (`TCP_USER_TIMEOUT` on Linux; also each quote host restart) or writers panic, over 3 an hour | a frozen or overloaded quote host; a panic is a bug |
 | `SolverPriceMirrorBehind` | the feed thread's copy is over 10,000 states behind the matcher | the feed thread is stuck or overloaded; quotes from this solver are stale |
+| `SolverUnmatchedSpends` | spends of our private remainders, seen by the executor's store, matched no order row for 30 minutes (`solver_executor_unmatched_spends`) | usually harmless (spends of notes that never became orders); if it grows, check confirmations: a remainder that never got its row |

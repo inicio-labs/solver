@@ -5,9 +5,15 @@ use anyhow::Result;
 use diesel::prelude::*;
 use miden_protocol::note::NoteType;
 
-use super::postgres_db::{insert_orders_batch_tx, retire_spent_private_orders_tx};
+use super::postgres_db::{
+    insert_orders_batch_tx, open_private_user_notes_tx, persist_door_order_tx,
+    retire_spent_private_orders_tx,
+};
 use super::postgres_models::NewOrderRow;
-use super::postgres_test::{id, maker, order, order_of, reserve, status, submit, Side, TestSchema};
+use super::postgres_schema::orders;
+use super::postgres_test::{
+    self, id, maker, order, order_of, reserve, set_status, status, submit, Side, TestSchema,
+};
 use super::DbError;
 
 #[test]
@@ -91,5 +97,94 @@ fn retiring_nothing_writes_nothing() -> Result<()> {
         conn.transaction::<_, DbError, _>(|conn| retire_spent_private_orders_tx(conn, &[]))?;
     assert!(update.is_empty());
     assert!(seen.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires SOLVER_TEST_DATABASE_URL"]
+fn a_remainder_posted_before_our_confirmation_keeps_its_parents_slot() -> Result<()> {
+    let mut schema = TestSchema::migrated()?;
+    let conn = &mut schema.conn;
+    let parent = order(6, Side::Sell, 100, 50);
+    conn.transaction::<_, DbError, _>(|conn| {
+        insert_orders_batch_tx(conn, &[NewOrderRow::parsed(&parent, 1)?], 1)
+    })?;
+    let (input, _, remainder) = postgres_test::fill(9, &parent, 20);
+    let remainder = remainder.expect("a partial fill");
+    postgres_test::prepare(conn, 9, &[input])?;
+    let parent_slot: i64 = orders::table
+        .find(id(&parent))
+        .select(orders::priority_seq)
+        .first(conn)?;
+
+    // The wallet posts the remainder before our executor confirms.
+    let update =
+        conn.transaction::<_, DbError, _>(|conn| persist_door_order_tx(conn, &remainder))?;
+    assert_eq!(update.active.len(), 1);
+    assert_eq!(update.active[0].priority_seq, u64::try_from(parent_slot)?);
+    // Posted again: nothing new.
+    let again =
+        conn.transaction::<_, DbError, _>(|conn| persist_door_order_tx(conn, &remainder))?;
+    assert!(again.active.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires SOLVER_TEST_DATABASE_URL"]
+fn a_door_order_joins_the_queue_without_moving_the_sync_cursor() -> Result<()> {
+    use super::postgres_schema::sync_state;
+    let mut schema = TestSchema::migrated()?;
+    let conn = &mut schema.conn;
+    let cursor = |conn: &mut diesel::PgConnection| -> Result<i64> {
+        Ok(sync_state::table
+            .find(1_i16)
+            .select(sync_state::last_fetched_block)
+            .first(conn)?)
+    };
+    let before = cursor(conn)?;
+    let note = order(7, Side::Sell, 100, 50);
+    let update = conn.transaction::<_, DbError, _>(|conn| persist_door_order_tx(conn, &note))?;
+    assert_eq!(update.active.len(), 1);
+    assert_eq!(status(conn, &note)?.as_deref(), Some("active"));
+    assert_eq!(cursor(conn)?, before);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires SOLVER_TEST_DATABASE_URL"]
+fn startup_reimport_lists_open_private_user_orders_only() -> Result<()> {
+    let mut schema = TestSchema::migrated()?;
+    let conn = &mut schema.conn;
+    let open = order(8, Side::Sell, 100, 50);
+    let settling = order(9, Side::Sell, 100, 50);
+    let filled = order(10, Side::Sell, 100, 50);
+    let public = order_of(11, Side::Sell, 100, 50, NoteType::Public);
+    let maker_order = order(12, Side::Buy, 50, 100);
+    conn.transaction::<_, DbError, _>(|conn| {
+        insert_orders_batch_tx(
+            conn,
+            &[
+                NewOrderRow::parsed(&open, 1)?,
+                NewOrderRow::parsed(&settling, 1)?,
+                NewOrderRow::parsed(&filled, 1)?,
+                NewOrderRow::parsed(&public, 1)?,
+            ],
+            1,
+        )
+    })?;
+    set_status(conn, &settling, "settling")?;
+    set_status(conn, &filled, "executed")?;
+    let alpha = maker(conn, "alpha")?;
+    submit(conn, alpha, 1, &maker_order, true)?;
+
+    let mut listed: Vec<_> = conn
+        .transaction::<_, DbError, _>(open_private_user_notes_tx)?
+        .iter()
+        .map(|note| note.id())
+        .collect();
+    listed.sort();
+    let mut expected = vec![open.id(), settling.id()];
+    expected.sort();
+    assert_eq!(listed, expected);
     Ok(())
 }

@@ -381,6 +381,7 @@ pub async fn start(
         last_sync_handle,
         solver_id,
         clearing_bootstrap,
+        None,
     )?;
     // Finish durable-note recovery and book hydration before the executor can
     // confirm/reactivate attempts. This prevents a stale startup snapshot from

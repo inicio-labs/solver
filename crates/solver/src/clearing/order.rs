@@ -76,9 +76,12 @@ impl Order {
         Ok(parsed)
     }
 
-    /// Maker-owned orders stay in the common book but cannot be offered to RFQ.
+    /// Maker-owned orders and private notes stay in the common book but
+    /// cannot be offered to RFQ: routing hands the whole note to an outside
+    /// DEX, and a private note's contents must not leave the solver.
     pub(crate) fn can_route_to_rfq(&self) -> bool {
         self.maker.is_none()
+            && self.note.metadata().note_type() == miden_protocol::note::NoteType::Public
     }
 
     pub fn id(&self) -> NoteId {
@@ -392,5 +395,22 @@ impl MatchOrder<'_> {
             release,
             protocol_fee_target,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use miden_protocol::note::NoteType;
+
+    use super::Order;
+    use crate::db::postgres_test::{order_of, Side};
+
+    #[test]
+    fn only_public_user_notes_can_be_routed() {
+        let public = order_of(1, Side::Sell, 100, 50, NoteType::Public);
+        let private = order_of(2, Side::Sell, 100, 50, NoteType::Private);
+        assert!(Order::from_note(&public, 1).unwrap().can_route_to_rfq());
+        // Routing hands the whole note to an outside DEX.
+        assert!(!Order::from_note(&private, 2).unwrap().can_route_to_rfq());
     }
 }

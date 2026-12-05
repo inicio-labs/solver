@@ -14,6 +14,8 @@ pub mod postgres_schema;
 pub mod postgres_test;
 #[cfg(test)]
 mod stp_tests;
+#[cfg(test)]
+mod wallet_order_tests;
 
 pub use error::{DbError, DbResult};
 pub use postgres_pool::{IntakeSession, PgPool as DbPool};

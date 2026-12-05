@@ -16,8 +16,11 @@ use std::time::Duration;
 use crate::wallet_order::door::{DoorAnswer, Retry};
 
 pub mod host;
+pub mod route;
 pub mod solver;
 
+#[cfg(test)]
+mod route_tests;
 #[cfg(test)]
 mod tests;
 

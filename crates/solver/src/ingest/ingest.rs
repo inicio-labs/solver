@@ -26,6 +26,7 @@ use crate::db::postgres_models::NewOrderRow;
 use crate::db::{self, DbPool, DbResult};
 use crate::types::Order as PipelineOrder;
 use crate::types::{BookOrder, BookUpdate, TokenId};
+use crate::wallet_order::door::{self, Door, DoorRequest};
 
 /// Notes per startup-recovery write transaction. Keeps each transaction well
 /// inside the writer's statement timeout however much history the client has.
@@ -162,6 +163,7 @@ pub async fn run_ingest(
     cancel: CancellationToken,
     last_sync_unix_seconds: Arc<AtomicU64>,
     solver_id: AccountId,
+    mut door: Option<Door>,
 ) {
     // Sync advances the client's durable cursor before the database sees the
     // result, so a failed persist keeps that result and retries it before the
@@ -170,7 +172,10 @@ pub async fn run_ingest(
     // sync meanwhile. Only a fatal writer, a closed matcher channel, or a
     // failure that would repeat stops the pipeline.
     let mut unpersisted: Option<(SyncResult, u32)> = None;
-    loop {
+    'ingest: loop {
+        // Syncs keep a fixed rhythm: wallet orders between two syncs never
+        // move the next one.
+        let next_sync = tokio::time::Instant::now() + interval;
         let sync = match unpersisted.take() {
             Some(retry) => Some(retry),
             None => match client.lock().await.sync_state().await {
@@ -213,12 +218,63 @@ pub async fn run_ingest(
         // tick fires immediately, not after `interval`). This is where a
         // shutdown almost always lands, since the loop is asleep most of the
         // time — so cancellation is still effectively instant in practice.
-        tokio::select! {
-            _ = cancel.cancelled() => break,
-            _ = tokio::time::sleep(interval) => {}
+        // Wallet orders are served here, a few per gap, on this thread: the
+        // import and the save run between two syncs, so no sync sees a
+        // note's spend before its order row exists.
+        let mut served = 0;
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break 'ingest,
+                _ = tokio::time::sleep_until(next_sync) => break,
+                request = next_door_request(&mut door), if served < door::MAX_PER_GAP => {
+                    let Some(request) = request else {
+                        // Every sender is gone: the door is closed.
+                        door = None;
+                        continue;
+                    };
+                    served += 1;
+                    let Some(open) = door.as_ref() else { continue };
+                    serve_door_request(&client, &pool, &book_tx, solver_id, open, request, next_sync).await;
+                }
+            }
         }
     }
     tracing::info!("ingest cancelled, shutting down");
+}
+
+/// The next wallet order, or never when the door is closed.
+async fn next_door_request(door: &mut Option<Door>) -> Option<DoorRequest> {
+    match door {
+        Some(door) => door.requests.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn serve_door_request(
+    client: &Arc<Mutex<dyn MidenClient>>,
+    pool: &DbPool,
+    book_tx: &mpsc::Sender<BookUpdate>,
+    solver_id: AccountId,
+    door: &Door,
+    request: DoorRequest,
+    next_sync: tokio::time::Instant,
+) {
+    let now = tokio::time::Instant::now();
+    if request.deadline <= now || request.reply.is_closed() {
+        // The sender already answered the wallet; skip the work.
+        return;
+    }
+    let answer = door::handle(
+        &mut *client.lock().await,
+        pool,
+        book_tx,
+        solver_id,
+        &door.traded,
+        &request.note,
+        next_sync.saturating_duration_since(now),
+    )
+    .await;
+    let _ = request.reply.send(answer);
 }
 
 impl SyncResult {
@@ -646,6 +702,7 @@ pub(crate) fn spawn_ingest_thread(
     last_sync: Arc<AtomicU64>,
     solver_id: AccountId,
     clearing_bootstrap: oneshot::Sender<crate::matcher::ClearingBootstrap>,
+    door: Option<Door>,
 ) -> anyhow::Result<(thread::JoinHandle<()>, crate::start::ClientReady)> {
     use anyhow::Context;
     let task_cancel = cancel.clone();
@@ -666,6 +723,7 @@ pub(crate) fn spawn_ingest_thread(
             last_sync,
             solver_id,
             clearing_bootstrap,
+            door,
         )
         .await
         .context("spawn_ingest_tasks")
@@ -1185,6 +1243,7 @@ pub mod tests {
             cancel.clone(),
             last_sync.clone(),
             solver,
+            None,
         );
         tokio::pin!(ingest);
 
@@ -1364,6 +1423,7 @@ pub mod tests {
             cancel.clone(),
             last_sync,
             solver,
+            None,
         );
         tokio::pin!(ingest);
 

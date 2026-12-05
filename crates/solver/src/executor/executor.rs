@@ -921,7 +921,7 @@ async fn remainders_spent(
         chain.check_consumed_notes(&public).await?
     };
     if !private.is_empty() {
-        match chain.admit_committed(&private).await {
+        match chain.admit_committed(&private, false).await {
             Ok(admissions) => {
                 for (id, admission) in admissions {
                     match admission {
@@ -929,7 +929,7 @@ async fn remainders_spent(
                             spent.insert(id);
                         }
                         Admission::Unspent => {}
-                        Admission::NotInBlock => return Ok(None),
+                        Admission::NotInBlock | Admission::Behind => return Ok(None),
                     }
                 }
             }

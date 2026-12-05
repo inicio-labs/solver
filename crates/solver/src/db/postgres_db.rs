@@ -48,17 +48,7 @@ pub fn insert_orders_batch_tx(
 ) -> DbResult<HashMap<Vec<u8>, u64>> {
     let block_number =
         i64::try_from(block_number).map_err(|_| DbError::BlockOutOfRange(block_number))?;
-    let mut inserted: Vec<(Vec<u8>, i64)> = Vec::with_capacity(new_orders.len());
-    for chunk in new_orders.chunks(INSERT_CHUNK_ROWS) {
-        inserted.extend(
-            diesel::insert_into(orders::table)
-                .values(chunk)
-                .on_conflict(orders::note_id)
-                .do_nothing()
-                .returning((orders::note_id, orders::priority_seq))
-                .get_results::<(Vec<u8>, i64)>(conn)?,
-        );
-    }
+    let inserted = insert_orders_tx(conn, new_orders)?;
     let advanced = diesel::update(sync_state::table.find(1_i16))
         .set(sync_state::last_fetched_block.eq(block_number))
         .execute(conn)?;
@@ -70,6 +60,26 @@ pub fn insert_orders_batch_tx(
         block_number,
         "persisted PostgreSQL ingest batch"
     );
+    Ok(inserted)
+}
+
+/// Insert orders, skipping any already stored, without moving ingest's sync
+/// cursor. Returns the inserted IDs with their FIFO slots.
+fn insert_orders_tx(
+    conn: &mut PgConnection,
+    new_orders: &[NewOrderRow],
+) -> DbResult<HashMap<Vec<u8>, u64>> {
+    let mut inserted: Vec<(Vec<u8>, i64)> = Vec::with_capacity(new_orders.len());
+    for chunk in new_orders.chunks(INSERT_CHUNK_ROWS) {
+        inserted.extend(
+            diesel::insert_into(orders::table)
+                .values(chunk)
+                .on_conflict(orders::note_id)
+                .do_nothing()
+                .returning((orders::note_id, orders::priority_seq))
+                .get_results::<(Vec<u8>, i64)>(conn)?,
+        );
+    }
     inserted
         .into_iter()
         .map(|(id, sequence)| Ok((id, u64::try_from(sequence)?)))
@@ -196,6 +206,74 @@ pub fn mark_orders_onchain_nullified_tx(
         .set(orders::status.eq(OrderStatus::OnchainNullified.as_str()))
         .execute(conn)?,
     )
+}
+
+/// Notes of open (active or settling) orders that are private and not maker
+/// orders: the ones only an explicit import puts in a client's store.
+pub fn open_private_user_notes_tx(conn: &mut PgConnection) -> DbResult<Vec<Note>> {
+    let rows: Vec<(Vec<u8>, Option<Vec<u8>>)> = orders::table
+        .filter(
+            orders::status.eq_any([OrderStatus::Active.as_str(), OrderStatus::Settling.as_str()]),
+        )
+        .select((orders::raw_data, orders::lineage_id))
+        .load(conn)?;
+    let lineages: Vec<&Vec<u8>> = rows.iter().filter_map(|row| row.1.as_ref()).collect();
+    let claimed: HashSet<Vec<u8>> = maker_lineages::table
+        .filter(maker_lineages::lineage_id.eq_any(lineages))
+        .select(maker_lineages::lineage_id)
+        .load::<Vec<u8>>(conn)?
+        .into_iter()
+        .collect();
+    let mut notes = Vec::new();
+    for (raw_data, lineage_id) in &rows {
+        if lineage_id
+            .as_ref()
+            .is_some_and(|lineage| claimed.contains(lineage))
+        {
+            continue;
+        }
+        let note = Note::read_from(&mut SliceReader::new(raw_data))?;
+        if note.metadata().note_type() == miden_protocol::note::NoteType::Private {
+            notes.push(note);
+        }
+    }
+    Ok(notes)
+}
+
+/// The status of `note_id`'s order row, if it has one.
+pub fn order_status_tx(conn: &mut PgConnection, note_id: &[u8]) -> DbResult<Option<String>> {
+    Ok(orders::table
+        .find(note_id)
+        .select(orders::status)
+        .first(conn)
+        .optional()?)
+}
+
+/// Save a wallet order the door admitted (the note is in a block, unspent,
+/// and in ingest's store). A remainder one of our settlements expects keeps
+/// its parent's FIFO slot; anything else joins the queue now. Ingest's sync
+/// cursor is not touched: this is not a sync.
+pub fn persist_door_order_tx(conn: &mut PgConnection, note: &Note) -> DbResult<BookUpdate> {
+    let (expected, remainders) = ingest_expected_remainders_tx(conn, std::slice::from_ref(note))?;
+    if !expected.is_empty() {
+        return Ok(BookUpdate {
+            removed: Vec::new(),
+            active: remainders,
+            maker_updates: Vec::new(),
+        });
+    }
+    let arrival_unix = crate::types::now_unix();
+    let inserted = insert_orders_tx(conn, &[NewOrderRow::parsed(note, arrival_unix)?])?;
+    let mut update = BookUpdate::default();
+    if let Some(&priority_seq) = inserted.get(note.id().to_bytes().as_slice()) {
+        update.active.push(BookOrder {
+            priority_seq,
+            arrival_unix,
+            note: std::sync::Arc::new(note.clone()),
+            maker: None,
+        });
+    }
+    Ok(update)
 }
 
 /// Retire the private, non-maker orders among `note_ids`, notes the

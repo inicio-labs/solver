@@ -198,6 +198,61 @@ pub fn mark_orders_onchain_nullified_tx(
     )
 }
 
+/// Retire the private, non-maker orders among `note_ids`, notes the
+/// executor's own store saw someone else spend: the leftovers our settlements
+/// created. Maker notes are the maker watcher's and public notes are
+/// ingest's, so both are left alone. Returns the book update and every ID that
+/// has an order row, so the caller knows which spends matched no row yet (a
+/// spend seen before our confirmation saved the leftover).
+pub fn retire_spent_private_orders_tx(
+    conn: &mut PgConnection,
+    note_ids: &[Vec<u8>],
+) -> DbResult<(BookUpdate, HashSet<Vec<u8>>)> {
+    /// Note ID, serialized note, lineage.
+    type Row = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
+    if note_ids.is_empty() {
+        return Ok((BookUpdate::default(), HashSet::new()));
+    }
+    let rows: Vec<Row> = orders::table
+        .filter(orders::note_id.eq_any(note_ids))
+        .select((orders::note_id, orders::raw_data, orders::lineage_id))
+        .load(conn)?;
+    let lineages: Vec<&Vec<u8>> = rows.iter().filter_map(|row| row.2.as_ref()).collect();
+    // A claimed lineage makes a maker order, whatever orders.maker_id says.
+    let claimed: HashSet<Vec<u8>> = maker_lineages::table
+        .filter(maker_lineages::lineage_id.eq_any(lineages))
+        .select(maker_lineages::lineage_id)
+        .load::<Vec<u8>>(conn)?
+        .into_iter()
+        .collect();
+    let mut retire = Vec::new();
+    let mut removed = Vec::new();
+    for (note_id, raw_data, lineage_id) in &rows {
+        if lineage_id
+            .as_ref()
+            .is_some_and(|lineage| claimed.contains(lineage))
+        {
+            continue;
+        }
+        let note = Note::read_from(&mut SliceReader::new(raw_data))?;
+        if note.metadata().note_type() != miden_protocol::note::NoteType::Private {
+            continue;
+        }
+        retire.push(note_id.clone());
+        removed.push(note.id());
+    }
+    mark_orders_onchain_nullified_tx(conn, &retire)?;
+    let seen = rows.into_iter().map(|row| row.0).collect();
+    Ok((
+        BookUpdate {
+            removed,
+            active: Vec::new(),
+            maker_updates: Vec::new(),
+        },
+        seen,
+    ))
+}
+
 /// Reserve all parents after proof, before submission. A missing or consumed
 /// parent rolls back the attempt row and every other parent transition.
 pub fn prepare_settlement_tx(

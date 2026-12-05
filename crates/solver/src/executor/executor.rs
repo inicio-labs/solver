@@ -4,6 +4,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use consume_script::ConsumeAssetScript;
+use miden_client::note::NoteType;
 use miden_client::store::TransactionFilter;
 use miden_client::transaction::{
     DiscardCause, NoteArgs, TransactionRequest, TransactionRequestBuilder, TransactionResult,
@@ -31,7 +32,7 @@ use crate::db::postgres_db::NodeAnswer;
 use crate::db::postgres_models::{SettlementAttemptRow, SettlementInputRow, SettlementStatus};
 use crate::db::{self, DbPool};
 use crate::gateway::metrics as gateway_metrics;
-use crate::ingest::{ChainError, MidenClient, MidenClientAdapter};
+use crate::ingest::{Admission, ChainError, ChainResult, MidenClient, MidenClientAdapter};
 use crate::swap_eta::SettlementStats;
 use crate::types::{BookOrder, BookUpdate, ExecutionBatch, SettlementError, TokenId};
 
@@ -900,6 +901,140 @@ async fn claim_incoming_funds(
     Ok(count)
 }
 
+/// Which of `remainders` (our settlement's leftovers) someone already spent,
+/// or `None` while the node has no block holding one. A private remainder is
+/// added to the executor's own store so its later syncs report a spend by
+/// someone else: the client keeps a note our transaction created as an input
+/// note only when it could fill it from the solver's vault. A public one is
+/// ingest's, found by its tag, so only its nullifier is checked.
+async fn remainders_spent(
+    chain: &mut dyn MidenClient,
+    remainders: &[Note],
+) -> ChainResult<Option<HashSet<NoteId>>> {
+    let (private, public): (Vec<Note>, Vec<Note>) = remainders
+        .iter()
+        .cloned()
+        .partition(|note| note.metadata().note_type() == NoteType::Private);
+    let mut spent = if public.is_empty() {
+        HashSet::new()
+    } else {
+        chain.check_consumed_notes(&public).await?
+    };
+    if !private.is_empty() {
+        match chain.admit_committed(&private).await {
+            Ok(admissions) => {
+                for (id, admission) in admissions {
+                    match admission {
+                        Admission::Spent => {
+                            spent.insert(id);
+                        }
+                        Admission::Unspent => {}
+                        Admission::NotInBlock => return Ok(None),
+                    }
+                }
+            }
+            // Never let the watch hold up a confirmation: check the
+            // nullifiers as before; this remainder goes unwatched, and a
+            // settlement that later tries to spend it after a reclaim fails
+            // and retires it.
+            Err(error) => {
+                tracing::warn!(%error, "adding remainders to the executor store failed; they stay unwatched");
+                spent.extend(chain.check_consumed_notes(&private).await?);
+            }
+        }
+    }
+    Ok(Some(spent))
+}
+
+/// How long a spend the executor's store saw someone else make may wait for
+/// its order row: it can come before our confirmation saves the remainder
+/// (the store already kept it when the vault could fill it).
+const UNMATCHED_SPEND_TTL: Duration = Duration::from_secs(30 * 60);
+/// At most this many waiting spends; the oldest go first.
+const UNMATCHED_SPENDS_MAX: usize = 10_000;
+
+/// Retires our private remainders that someone else spent (a reclaim, or a
+/// fill elsewhere), seen by the executor's own syncs. Spends of ours are
+/// skipped: confirmation owns them. Every spend the store reports stays here
+/// until it is classified and matched to an order row, or too old, because
+/// the store reports each spend only once.
+#[derive(Default)]
+struct ExternalSpends {
+    waiting: HashMap<NoteId, Instant>,
+}
+
+impl ExternalSpends {
+    async fn report(
+        &mut self,
+        chain: &Arc<Mutex<dyn MidenClient>>,
+        pool: &DbPool,
+        book_tx: &mpsc::Sender<BookUpdate>,
+        consumed: &[NoteId],
+    ) {
+        let now = Instant::now();
+        for id in consumed {
+            self.waiting.entry(*id).or_insert(now);
+        }
+        self.waiting
+            .retain(|_, since| now.duration_since(*since) < UNMATCHED_SPEND_TTL);
+        if self.waiting.len() > UNMATCHED_SPENDS_MAX {
+            let mut by_age: Vec<(NoteId, Instant)> =
+                self.waiting.iter().map(|(id, at)| (*id, *at)).collect();
+            by_age.sort_by_key(|(_, at)| *at);
+            for (id, _) in &by_age[..self.waiting.len() - UNMATCHED_SPENDS_MAX] {
+                self.waiting.remove(id);
+            }
+        }
+        if self.waiting.is_empty() {
+            metrics::record_external_spends(0, 0);
+            return;
+        }
+        let candidates: Vec<NoteId> = self.waiting.keys().copied().collect();
+        let external: HashSet<NoteId> = match chain
+            .lock()
+            .await
+            .externally_consumed(&candidates)
+            .await
+        {
+            Ok(ids) => ids.into_iter().collect(),
+            Err(error) => {
+                tracing::warn!(%error, "reading the executor store's spends failed; retrying after the next sync");
+                return;
+            }
+        };
+        self.waiting.retain(|id, _| external.contains(id));
+        if self.waiting.is_empty() {
+            metrics::record_external_spends(0, 0);
+            return;
+        }
+        let ids: Vec<Vec<u8>> = self
+            .waiting
+            .keys()
+            .map(|id| id.to_bytes().to_vec())
+            .collect();
+        let outcome = pool
+            .write_book_with(book_tx, move |conn| {
+                let (update, seen) = db::postgres_db::retire_spent_private_orders_tx(conn, &ids)?;
+                let retired = update.removed.len();
+                Ok((update, (seen, retired)))
+            })
+            .await;
+        match outcome {
+            Ok((seen, retired)) => {
+                self.waiting
+                    .retain(|id, _| !seen.contains(id.to_bytes().as_slice()));
+                if retired > 0 {
+                    tracing::info!(retired, "retired private remainders someone else spent");
+                }
+                metrics::record_external_spends(retired, self.waiting.len());
+            }
+            Err(error) => {
+                tracing::warn!(%error, "retiring spent private remainders failed; retrying after the next sync");
+            }
+        }
+    }
+}
+
 /// Run one claim. On failure, log it and return when the next attempt may run.
 async fn claim_or_back_off(
     client: &Arc<Mutex<Client<FilesystemKeyStore>>>,
@@ -1544,29 +1679,29 @@ impl Executor {
     }
 
     /// Our transaction committed: retire its parents and activate its remainders.
-    /// A remainder may already be consumed by the time we confirm, so its
-    /// nullifier is checked first; a consumed one keeps its FIFO slot but is
-    /// never activated. Returns `false` (retry next tick) if that lookup fails.
+    /// A remainder may already be consumed by the time we confirm, so it is
+    /// checked first; a consumed one keeps its FIFO slot but is never
+    /// activated. Returns `false` (retry next tick) if that check fails.
     async fn activate_confirmed_settlement(
         &self,
         settlement: &PendingSettlement,
         commit_block: BlockNumber,
     ) -> ExecResult<bool> {
-        let consumed_children = if settlement.child_notes.is_empty() {
-            HashSet::new()
-        } else {
-            match self
-                .miden_adapter
-                .lock()
-                .await
-                .check_consumed_notes(&settlement.child_notes)
-                .await
-            {
-                Ok(consumed) => consumed,
-                Err(error) => {
-                    tracing::warn!(%error, "remainder nullifier lookup failed; confirming next tick");
-                    return Ok(false);
-                }
+        // Held until the confirmation commits, so no executor sync runs in
+        // between: a spend it saw before the remainder's row exists would
+        // match nothing, and the store reports each spend once.
+        let mut chain = self.miden_adapter.lock().await;
+        let consumed_children = match remainders_spent(&mut *chain, &settlement.child_notes).await {
+            Ok(Some(consumed)) => consumed,
+            Ok(None) => {
+                tracing::warn!(
+                    "a remainder is not in a block on our node yet; confirming next tick"
+                );
+                return Ok(false);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "remainder check failed; confirming next tick");
+                return Ok(false);
             }
         };
         let attempt_id = settlement.id_bytes().to_vec();
@@ -1586,6 +1721,7 @@ impl Executor {
                 Ok((confirmed.update, confirmed.activated_makers))
             })
             .await?;
+        drop(chain);
         metrics::record_confirmed(settlement.taken_at_ms, crate::types::now_millis());
         for maker_id in activated {
             gateway_metrics::count_activation(maker_id, "settlement");
@@ -1671,9 +1807,10 @@ impl Executor {
 /// `LocalSet`; builds the executor client on-thread (so the `!Send` `Client`
 /// never crosses a thread boundary), then runs the executor + the tagless
 /// executor-sync task. The sync task discovers no notes (no tag
-/// subscriptions); it only keeps the executor client's reference block recent
-/// off the critical path (the node rejects txs whose reference block is older
-/// than its acceptance window). Submitting does NOT pull chain state — the
+/// subscriptions). It keeps the executor client's reference block recent off
+/// the critical path (the node rejects txs whose reference block is older
+/// than its acceptance window), and retires our private remainders that its
+/// store saw someone else spend. Submitting does NOT pull chain state — the
 /// client optimistically applies its own tx — so consecutive settlements stay
 /// consistent without a sync between them.
 ///
@@ -1706,12 +1843,16 @@ pub(crate) fn spawn_executor_thread(
         // Miden 0.16 seals transaction inputs against synced chain headers, so
         // an unsynced client can't submit. Sync once before accepting batches;
         // the periodic sync task below sleeps before its first tick.
-        adapter
+        let first = adapter
             .lock()
             .await
             .sync_state()
             .await
             .context("initial executor sync")?;
+        let mut external = ExternalSpends::default();
+        external
+            .report(&adapter, &db_pool, &book_tx, &first.consumed_notes)
+            .await;
         match adapter.lock().await.fee_parameters().await {
             Ok(Some((faucet, base_fee))) => {
                 tracing::info!(fee_faucet = %faucet, base_fee, "chain fee parameters");
@@ -1720,6 +1861,7 @@ pub(crate) fn spawn_executor_thread(
             Err(e) => tracing::warn!(error = %e, "could not read chain fee parameters at boot"),
         }
 
+        let (sync_pool, sync_book_tx) = (db_pool.clone(), book_tx.clone());
         let executor = tokio::task::spawn_local(run_executor(
             shared.clone(),
             adapter.clone(),
@@ -1741,10 +1883,17 @@ pub(crate) fn spawn_executor_thread(
                 tokio::select! {
                     _ = task_cancel.cancelled() => break,
                     _ = tokio::time::sleep(sync_interval) => {
-                        if let Err(e) = adapter.lock().await.sync_state().await {
-                            tracing::warn!(error = %e, "executor-client tagless sync failed; will retry next tick");
-                            continue;
-                        }
+                        let sync = adapter.lock().await.sync_state().await;
+                        let sync = match sync {
+                            Ok(sync) => sync,
+                            Err(e) => {
+                                tracing::warn!(error = %e, "executor-client tagless sync failed; will retry next tick");
+                                continue;
+                            }
+                        };
+                        external
+                            .report(&adapter, &sync_pool, &sync_book_tx, &sync.consumed_notes)
+                            .await;
                         if claim_retry_at.is_some_and(|at| tokio::time::Instant::now() < at) {
                             continue;
                         }

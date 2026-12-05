@@ -197,7 +197,7 @@ impl ClearingBook {
             .keys()
             .filter_map(|pair| {
                 let index = self.pairs.get(pair)?;
-                // Maker orders are never routed (ADR 0003).
+                // Maker orders (ADR 0003) and private notes are never routed.
                 let orders = index
                     .values()
                     .filter_map(|id| self.orders.get(id))

@@ -1,8 +1,9 @@
 use async_trait::async_trait;
 use diesel::pg::PgConnection;
 use miden_client::keystore::FilesystemKeyStore;
-use miden_client::note::NoteType;
+use miden_client::note::{NoteFile, NoteType};
 use miden_client::rpc::NodeRpcClient;
+use miden_client::store::InputNoteState;
 use miden_client::Client;
 use miden_protocol::account::AccountId;
 use miden_protocol::asset::FungibleAsset;
@@ -97,6 +98,46 @@ pub trait MidenClient {
     async fn fee_parameters(&mut self) -> ChainResult<Option<(TokenId, u32)>> {
         Ok(None)
     }
+
+    /// Adds notes that are in a block to this client's store, so its later
+    /// syncs report their spends, and says whether each was spent already.
+    /// The client keeps a note our transaction created as an input note only
+    /// when it could fill it from the solver's vault, so a leftover must be
+    /// added explicitly to be watched. The default, for clients without a
+    /// store, only checks the nullifiers.
+    async fn admit_committed(&mut self, notes: &[Note]) -> ChainResult<HashMap<NoteId, Admission>> {
+        let spent = self.check_consumed_notes(notes).await?;
+        Ok(notes
+            .iter()
+            .map(|note| {
+                let admission = if spent.contains(&note.id()) {
+                    Admission::Spent
+                } else {
+                    Admission::Unspent
+                };
+                (note.id(), admission)
+            })
+            .collect())
+    }
+
+    /// Of `consumed` (a sync's spent notes), those someone else spent: the
+    /// store saw the nullifier on chain without a transaction of ours. Our
+    /// own spends are left out. The default, for clients without a store,
+    /// reports none.
+    async fn externally_consumed(&mut self, _consumed: &[NoteId]) -> ChainResult<Vec<NoteId>> {
+        Ok(Vec::new())
+    }
+}
+
+/// What [`MidenClient::admit_committed`] found for a note.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admission {
+    /// In the store and unspent: later syncs report its spend.
+    Unspent,
+    /// Already spent on chain.
+    Spent,
+    /// The node has no block holding it yet.
+    NotInBlock,
 }
 
 /// Run the note ingestion loop.
@@ -477,6 +518,65 @@ impl MidenClient for MidenClientAdapter {
     async fn chain_tip(&mut self) -> ChainResult<BlockNumber> {
         let (header, _) = self.rpc.get_block_header_by_number(None, false).await?;
         Ok(header.block_num())
+    }
+
+    async fn admit_committed(&mut self, notes: &[Note]) -> ChainResult<HashMap<NoteId, Admission>> {
+        let ids: Vec<NoteId> = notes.iter().map(Note::id).collect();
+        let mut found = HashMap::new();
+        for chunk in ids.chunks(miden_protocol::MAX_INPUT_NOTES_PER_TX) {
+            for fetched in self.rpc.get_notes_by_id(chunk).await? {
+                found.insert(fetched.id(), fetched.inclusion_proof().clone());
+            }
+        }
+        let mut client = self.client.lock().await;
+        let files: Vec<NoteFile> = notes
+            .iter()
+            .filter_map(|note| {
+                let proof = found.get(&note.id())?;
+                Some(NoteFile::Committed {
+                    note: note.clone(),
+                    proof: proof.clone(),
+                })
+            })
+            .collect();
+        if !files.is_empty() {
+            client.import_notes(&files).await?;
+        }
+        // The import checks each nullifier from the note's block and stores
+        // an already spent note as consumed; later syncs never report that.
+        let admitted: Vec<NoteId> = found.keys().copied().collect();
+        let records = client
+            .get_input_notes(miden_client::store::NoteFilter::List(admitted))
+            .await?;
+        let mut answers: HashMap<NoteId, Admission> =
+            ids.iter().map(|id| (*id, Admission::NotInBlock)).collect();
+        for record in records {
+            let Some(id) = record.id() else { continue };
+            let admission = if record.is_consumed() {
+                Admission::Spent
+            } else {
+                Admission::Unspent
+            };
+            answers.insert(id, admission);
+        }
+        Ok(answers)
+    }
+
+    async fn externally_consumed(&mut self, consumed: &[NoteId]) -> ChainResult<Vec<NoteId>> {
+        if consumed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let records = self
+            .client
+            .lock()
+            .await
+            .get_input_notes(miden_client::store::NoteFilter::List(consumed.to_vec()))
+            .await?;
+        Ok(records
+            .iter()
+            .filter(|record| matches!(record.state(), InputNoteState::ConsumedExternal(_)))
+            .filter_map(|record| record.id())
+            .collect())
     }
 
     async fn fee_parameters(&mut self) -> ChainResult<Option<(TokenId, u32)>> {

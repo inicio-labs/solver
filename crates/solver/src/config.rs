@@ -677,6 +677,14 @@ fn check_quote_feed(feed: &QuoteFeedConfig) -> std::result::Result<(), ConfigErr
                 "each orders endpoint must be name:port",
             ));
         }
+        // Two equal entries dial one host twice with the same hello: the
+        // two links keep replacing each other.
+        if feed.orders_endpoints.len() == 2 && feed.orders_endpoints[0] == feed.orders_endpoints[1]
+        {
+            return Err(ConfigError::QuoteFeed(
+                "the two orders endpoints must differ",
+            ));
+        }
     }
     Ok(())
 }
@@ -966,6 +974,12 @@ mod tests {
             c.quote_feed.orders_endpoints = vec!["no-port".into()];
         });
         assert!(error.contains("name:port"), "{error}");
+        let error = check(|c| {
+            on(c);
+            c.quote_feed.orders = true;
+            c.quote_feed.orders_endpoints = vec!["a:7072".into(), "a:7072".into()];
+        });
+        assert!(error.contains("orders endpoints must differ"), "{error}");
         accepted(|c| {
             on(c);
             c.quote_feed.orders = true;

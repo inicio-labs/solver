@@ -25,6 +25,8 @@ use crate::wallet_order::door::{DoorAnswer, DoorRequest, Retry};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// A link that keeps failing is warned about this often at most.
+const WARN_EVERY: Duration = Duration::from_secs(60);
 /// Requests one link may have in the solver at once; more are told to retry.
 const IN_FLIGHT_MAX: usize = 32;
 /// Frames waiting to be written; a link this far behind is dropped.
@@ -42,23 +44,16 @@ pub struct Linking {
     pub door: mpsc::Sender<DoorRequest>,
 }
 
-/// Start the link thread.
+/// Start the link thread. Its runtime is built first, so a solver that
+/// cannot run the link fails startup instead of running with wallet orders
+/// silently off.
 pub fn spawn_order_link_thread(linking: Linking, cancel: CancellationToken) -> io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
     std::thread::Builder::new()
         .name("order-link".into())
-        .spawn(move || {
-            let runtime = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    tracing::error!(%error, "order link: no runtime; wallet orders are off");
-                    return;
-                }
-            };
-            runtime.block_on(run(linking, cancel));
-        })?;
+        .spawn(move || runtime.block_on(run(linking, cancel)))?;
     Ok(())
 }
 
@@ -79,6 +74,10 @@ pub async fn run(linking: Linking, cancel: CancellationToken) {
 /// Keep one endpoint linked: reconnect after a failure or a panic.
 async fn keep_linked(linking: Arc<Linking>, endpoint: String, cancel: CancellationToken) {
     let mut backoff = BACKOFF_MIN;
+    // A link that keeps failing (refused, another network, a closed port)
+    // shows at the default log level, once a minute at most.
+    let mut warned: Option<tokio::time::Instant> = None;
+    let mut failures: u32 = 0;
     while !cancel.is_cancelled() {
         let started = tokio::time::Instant::now();
         // Its own task, so a panic ends this attempt, not the thread.
@@ -86,18 +85,30 @@ async fn keep_linked(linking: Arc<Linking>, endpoint: String, cancel: Cancellati
         match attempt.await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
-                tracing::debug!(%endpoint, %error, "order link closed");
+                failures += 1;
+                if warned.is_none_or(|at| at.elapsed() >= WARN_EVERY) {
+                    tracing::warn!(%endpoint, %error, failures, "order link down; reconnecting");
+                    warned = Some(tokio::time::Instant::now());
+                } else {
+                    tracing::debug!(%endpoint, %error, "order link closed");
+                }
             }
             Err(error) => {
                 tracing::error!(%endpoint, %error, "order link task failed; restarting it")
             }
         }
         if started.elapsed() > BACKOFF_MAX {
+            // It was up for a while: start again from the shortest wait.
             backoff = BACKOFF_MIN;
+            failures = 0;
+            warned = None;
         }
+        // Jitter, like the feed's: hosts restarted together do not see every
+        // solver come back at the same instant.
+        let jitter = rand::random_range(0.75..=1.0);
         tokio::select! {
             _ = cancel.cancelled() => return,
-            _ = tokio::time::sleep(backoff) => {}
+            _ = tokio::time::sleep(backoff.mul_f64(jitter)) => {}
         }
         backoff = (backoff * 2).min(BACKOFF_MAX);
     }

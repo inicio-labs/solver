@@ -48,13 +48,28 @@ message NoteAnswer {
     INVALID = 4;
     RETRY = 5;
   }
+  enum RetryReason {
+    RETRY_REASON_UNSPECIFIED = 0;
+    // The node has no block holding the note yet.
+    RETRY_REASON_NOT_IN_BLOCK = 1;
+    // The note is in a block the solver has not synced yet.
+    RETRY_REASON_BEHIND = 2;
+    // The solver does not clear this pair (now).
+    RETRY_REASON_PAIR_NOT_TRADED = 3;
+    // Node or database trouble in the solver.
+    RETRY_REASON_UNAVAILABLE = 4;
+    // Too many wallet orders are waiting.
+    RETRY_REASON_BUSY = 5;
+  }
   uint64 number = 1;
   // Set once the note parsed.
   bytes note_id = 2;
   State state = 3;
-  // A fixed code for INVALID and RETRY.
+  // A fixed code for INVALID and RETRY, as text (sent on to the wallet).
   string reason = 4;
   uint32 retry_after_ms = 5;
+  // For RETRY: the same reason as `reason`, for the quote host to act on.
+  RetryReason retry_reason = 6;
 }
 
 // Both ways, every second; five quiet seconds end the link.

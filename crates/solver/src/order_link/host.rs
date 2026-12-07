@@ -74,6 +74,12 @@ impl OrderLink {
         self.state().current.as_ref().map(|c| c.genesis.clone())
     }
 
+    /// Requests waiting for an answer now.
+    #[cfg(test)]
+    pub(crate) fn pending_len(&self) -> usize {
+        self.state().pending.len()
+    }
+
     /// The linked solver's account.
     pub fn solver_account(&self) -> Option<miden_protocol::account::AccountId> {
         self.state().current.as_ref().and_then(|c| c.solver)
@@ -104,14 +110,15 @@ impl OrderLink {
             state.pending.insert(number, (connection, reply));
             (number, answer)
         };
+        // However this ends (answer, timeout, or the caller dropping this
+        // future), the entry goes: a request the solver never answers must
+        // not hold a slot until the link closes.
+        let _waiting = Waiting { link: self, number };
         match tokio::time::timeout(wait, answer).await {
             Ok(Ok(answer)) => Ok(answer),
             // The link went away; its requests are dropped.
             Ok(Err(_)) => Err(LinkError::NotLinked),
-            Err(_) => {
-                self.state().pending.remove(&number);
-                Err(LinkError::Timeout)
-            }
+            Err(_) => Err(LinkError::Timeout),
         }
     }
 
@@ -147,7 +154,7 @@ impl OrderLink {
             let cancel = cancel.clone();
             tokio::spawn(async move {
                 let _slot = slot;
-                if let Err(error) = link.connection(stream, &network, &cancel).await {
+                if let Err(error) = link.connection(stream, peer, &network, &cancel).await {
                     tracing::info!(%peer, %error, "order link ended");
                 }
             });
@@ -157,6 +164,7 @@ impl OrderLink {
     async fn connection(
         &self,
         stream: TcpStream,
+        peer: std::net::SocketAddr,
         network: &str,
         cancel: &CancellationToken,
     ) -> io::Result<()> {
@@ -164,6 +172,9 @@ impl OrderLink {
         let (mut read, mut write) = stream.into_split();
         let mut decoder = Decoder::<proto::LinkFrame>::with_limit(MAX_FRAME_BYTES);
         let mut buf = vec![0u8; 16 * 1024];
+        // One deadline for the whole hello: a peer trickling a byte at a
+        // time cannot hold a connection slot without saying hello.
+        let hello_by = tokio::time::Instant::now() + SILENCE;
         let hello = loop {
             if let Some(next) = decoder.next_frame().map_err(invalid)? {
                 match next.kind {
@@ -171,7 +182,7 @@ impl OrderLink {
                     _ => return Err(invalid("the first frame is not a hello")),
                 }
             }
-            let read = tokio::time::timeout(SILENCE, read.read(&mut buf))
+            let read = tokio::time::timeout_at(hello_by, read.read(&mut buf))
                 .await
                 .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
             if read == 0 {
@@ -182,6 +193,7 @@ impl OrderLink {
         let (outbox, mut queued) = mpsc::channel(OUTBOX);
         let connection = self.accept(&hello, network, outbox)?;
         tracing::info!(
+            %peer,
             owner_epoch = hello.owner_epoch,
             build = %hello.build,
             "order link accepted"
@@ -282,6 +294,18 @@ impl OrderLink {
             state.current = None;
             state.pending.retain(|_, (link, _)| *link != connection);
         }
+    }
+}
+
+/// Removes a request's pending entry when its asker stops waiting.
+struct Waiting<'a> {
+    link: &'a OrderLink,
+    number: u64,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.link.state().pending.remove(&self.number);
     }
 }
 

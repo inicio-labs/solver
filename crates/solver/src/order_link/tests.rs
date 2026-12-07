@@ -166,8 +166,9 @@ async fn an_older_solver_cannot_take_the_link_while_the_current_one_is_up() {
     let note = order_of(3, Side::Sell, 100, 50, NoteType::Private);
     let id = note.id();
     tokio::spawn(async move {
-        let request = newer.recv().await.unwrap();
-        request.reply.send(DoorAnswer::Done(id)).unwrap();
+        while let Some(request) = newer.recv().await {
+            let _ = request.reply.send(DoorAnswer::Done(id));
+        }
     });
     let answer = rig
         .link
@@ -175,8 +176,78 @@ async fn an_older_solver_cannot_take_the_link_while_the_current_one_is_up() {
         .await
         .unwrap();
     assert_eq!(answer.state(), State::Done, "the newer solver answers");
-    // ...and the older one (epoch 1) keeps being refused: it never sees a request.
+    // ...and an older one (epoch 1) is refused while it is up: a hello sent
+    // by hand is closed, and the newer solver still answers.
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut older = tokio::net::TcpStream::connect(&rig.addr).await.unwrap();
+        let mut bytes = Vec::new();
+        crate::quote_feed::wire::encode(
+            &super::frame(proto::link_frame::Kind::Hello(hello(1))),
+            &mut bytes,
+        );
+        older.write_all(&bytes).await.unwrap();
+        let mut buf = [0u8; 64];
+        let read = tokio::time::timeout(Duration::from_secs(2), older.read(&mut buf)).await;
+        assert!(
+            matches!(read, Ok(Ok(0)) | Ok(Err(_))),
+            "the host closed the older solver's link"
+        );
+    }
     tokio::time::sleep(Duration::from_millis(1500)).await;
+    let answer = rig
+        .link
+        .ask(note.to_bytes(), Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert_eq!(answer.state(), State::Done, "still the newer solver");
     assert!(rig.door.try_recv().is_err());
+    rig.cancel.cancel();
+}
+
+#[tokio::test]
+async fn a_request_its_asker_stops_waiting_for_leaves_no_entry() {
+    let rig = rig(4).await;
+    let note = order_of(4, Side::Sell, 100, 50, NoteType::Private).to_bytes();
+    // Nobody reads the door, so no answer comes; the asker goes away first
+    // (a wallet that disconnects, or the route's own timeout).
+    let asking = tokio::spawn({
+        let link = rig.link.clone();
+        async move { link.ask(note, Duration::from_secs(30)).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(rig.link.pending_len(), 1);
+    asking.abort();
+    let _ = asking.await;
+    assert_eq!(rig.link.pending_len(), 0);
+    rig.cancel.cancel();
+}
+
+#[tokio::test]
+async fn a_peer_that_trickles_bytes_without_a_hello_is_dropped() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let rig = rig(4).await;
+    let mut stream = tokio::net::TcpStream::connect(&rig.addr).await.unwrap();
+    // A length prefix for a large frame, then one byte a second: each read
+    // alone is inside the silence limit, the hello never is.
+    stream.write_all(&1000_u32.to_be_bytes()).await.unwrap();
+    let started = tokio::time::Instant::now();
+    let mut closed = false;
+    for _ in 0..12 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if stream.write_all(&[0]).await.is_err() {
+            closed = true;
+            break;
+        }
+        let mut byte = [0u8; 1];
+        if let Ok(Ok(0)) =
+            tokio::time::timeout(Duration::from_millis(10), stream.read(&mut byte)).await
+        {
+            closed = true;
+            break;
+        }
+    }
+    assert!(closed, "the host kept a peer that never said hello");
+    assert!(started.elapsed() < super::SILENCE + Duration::from_secs(2));
     rig.cancel.cancel();
 }

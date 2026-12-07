@@ -28,6 +28,11 @@ use tokio_util::sync::CancellationToken;
 
 use common::{build_test_client, temp_paths, MockClientFactory, PgSchema};
 
+/// Blocks proved while waiting for one step: well inside a settlement's
+/// 20-block window, so a slow machine fails with a clear message instead of
+/// an expired transaction inside the mock's block.
+const BLOCKS_PER_STEP: u32 = 10;
+
 /// `(status, priority_seq, note)` of every order row.
 async fn rows(db_url: &str) -> Result<Vec<(String, i64, Note)>> {
     let url = db_url.to_owned();
@@ -236,15 +241,28 @@ async fn a_private_wallet_order_is_taken_half_filled_and_its_reclaimed_remainder
                     users.rng(),
                 )?;
                 Box::pin(users.submit_new_transaction(bob.id(), request)).await?;
+                rpc.prove_block();
                 let alice_slot = rows(&pg.url)
                     .await?
                     .into_iter()
                     .find(|(_, _, note)| note.id() == alice_order.id())
                     .context("alice's row")?
                     .1;
+                // No block while the solver matches and proves: the
+                // settlement is valid for 20 blocks after its reference block.
+                common::wait_for_submitted_settlement(&pg.url, Duration::from_secs(900), || {
+                    solver.is_finished()
+                })
+                .await?;
                 let mut remainder = None;
-                for _ in 0..600 {
-                    rpc.prove_block();
+                let mut blocks = 0;
+                for tick in 0..600 {
+                    // At most one block a second, and far fewer than the
+                    // settlement's window, however slow the machine.
+                    if tick % 10 == 0 && blocks < BLOCKS_PER_STEP {
+                        rpc.prove_block();
+                        blocks += 1;
+                    }
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     let all = rows(&pg.url).await?;
                     let parent_done = all.iter().any(|(status, _, note)| {
@@ -258,8 +276,9 @@ async fn a_private_wallet_order_is_taken_half_filled_and_its_reclaimed_remainder
                         break;
                     }
                 }
-                let remainder =
-                    remainder.context("alice's private remainder never became active")?;
+                let remainder = remainder.with_context(|| {
+                    format!("alice's private remainder never became active ({blocks} blocks after the settlement was submitted)")
+                })?;
                 anyhow::ensure!(
                     remainder.metadata().note_type() == NoteType::Private,
                     "a private order leaves a private remainder"
@@ -271,8 +290,12 @@ async fn a_private_wallet_order_is_taken_half_filled_and_its_reclaimed_remainder
                     .build_pswap_cancel(remainder.clone(), alice.id())?;
                 Box::pin(users.submit_new_transaction(alice.id(), cancel_request)).await?;
                 let mut retired = false;
-                for _ in 0..300 {
-                    rpc.prove_block();
+                let mut blocks = 0;
+                for tick in 0..600 {
+                    if tick % 10 == 0 && blocks < BLOCKS_PER_STEP {
+                        rpc.prove_block();
+                        blocks += 1;
+                    }
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     retired = rows(&pg.url).await?.iter().any(|(status, _, note)| {
                         note.id() == remainder.id() && status == "onchain_nullified"

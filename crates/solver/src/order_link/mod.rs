@@ -28,7 +28,7 @@ pub mod proto {
 }
 
 use proto::link_frame::Kind;
-use proto::note_answer::State;
+use proto::note_answer::{RetryReason, State};
 
 /// The link's wire version.
 pub const PROTOCOL: u32 = 1;
@@ -72,6 +72,13 @@ pub(crate) fn answer_to_wire(number: u64, answer: &DoorAnswer) -> proto::NoteAns
             wire.set_state(State::Retry);
             let code: &'static str = (*reason).into();
             wire.reason = code.to_owned();
+            wire.set_retry_reason(match reason {
+                Retry::NotInBlock => RetryReason::NotInBlock,
+                Retry::Behind => RetryReason::Behind,
+                Retry::PairNotTraded => RetryReason::PairNotTraded,
+                Retry::Unavailable => RetryReason::Unavailable,
+                Retry::Busy => RetryReason::Busy,
+            });
             wire.retry_after_ms = u32::try_from(after.as_millis()).unwrap_or(u32::MAX);
         }
     }

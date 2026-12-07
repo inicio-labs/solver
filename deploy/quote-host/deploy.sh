@@ -80,26 +80,36 @@ mv -f "/opt/quote-api/$next/quote-api.new" "/opt/quote-api/$next/quote-api"
 systemctl enable "quote-api@$next"
 systemctl restart "quote-api@$next"
 
-# Whether the slot takes wallet orders: `enabled = true` under `[orders]`.
-orders_on() {
-  awk '/^\[/ { section = $0 } section == "[orders]" && /^enabled *= *true/ { found = 1 } END { exit !found }' \
-    "/etc/quote-api/$1.toml"
-}
-
 # Synced and ready: the copy is checked and recent, the public port answers,
-# and, when the slot takes wallet orders, the solver's order link is up
-# (docs/wallet-orders.md): without it every order would answer 503.
+# and, on a slot that takes wallet orders, the solver's order link is up
+# (docs/wallet-orders.md): without it every order would answer 503. A slot
+# takes wallet orders when its metrics page shows quote_order_link_linked
+# (the host's own answer, not a reading of its config file). `why` names the
+# check that failed last.
+why="the metrics page did not answer"
 synced() {
   local page
-  page=$(curl -fsS --max-time 5 "http://127.0.0.1:${metrics_port[$next]}/metrics") || return 1
-  grep -qx 'quote_feed_phase 2' <<<"$page" \
-    && { ! orders_on "$next" || grep -qx 'quote_order_link_linked 1' <<<"$page"; } \
-    && curl -fsS --max-time 5 -o /dev/null "http://127.0.0.1:${api_port[$next]}/readyz"
+  if ! page=$(curl -fsS --max-time 5 "http://127.0.0.1:${metrics_port[$next]}/metrics"); then
+    why="the metrics page did not answer"
+    return 1
+  fi
+  if ! grep -qx 'quote_feed_phase 2' <<<"$page"; then
+    why="the book copy is not synced (quote_feed_phase is not 2)"
+    return 1
+  fi
+  if grep -q '^quote_order_link_linked ' <<<"$page" && ! grep -qx 'quote_order_link_linked 1' <<<"$page"; then
+    why="wallet orders are on but the solver's order link is not up (quote_order_link_linked is not 1)"
+    return 1
+  fi
+  if ! curl -fsS --max-time 5 -o /dev/null "http://127.0.0.1:${api_port[$next]}/readyz"; then
+    why="/readyz did not answer 200"
+    return 1
+  fi
 }
 deadline=$((SECONDS + 120))
 until synced; do
   if (( SECONDS > deadline )); then
-    echo "$next did not sync within 120 s" >&2
+    echo "$next was not ready within 120 s: $why" >&2
     exit 1
   fi
   sleep 1

@@ -268,3 +268,22 @@ async fn a_solver_on_another_network_is_never_linked() {
     assert!(!link.linked(), "a testnet solver linked to a mainnet host");
     cancel.cancel();
 }
+
+#[tokio::test]
+async fn the_linked_metric_is_shown_only_while_the_link_is_served() {
+    let quiet = OrderLink::default();
+    assert_eq!(quiet.linked_now(), None, "no line with [orders] off");
+    quiet.mark_serving();
+    assert_eq!(quiet.linked_now(), Some(false), "served, no solver yet");
+
+    let rig = rig(4).await;
+    assert_eq!(rig.link.linked_now(), Some(true));
+    rig.cancel.cancel();
+    for _ in 0..100 {
+        if rig.link.linked_now() == Some(false) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the metric still says linked after the link closed");
+}

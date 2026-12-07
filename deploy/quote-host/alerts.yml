@@ -109,11 +109,11 @@ groups:
         labels: {severity: page}
         annotations:
           summary: "solver {{ $labels.instance }}: the feed thread's copy is over 10,000 order states behind the matcher"
-      - alert: SolverUnmatchedSpends
-        # Spends of our private remainders that matched no order row; retried
-        # for 30 minutes, then dropped (docs/wallet-orders.md).
-        expr: solver_executor_unmatched_spends > 0
-        for: 30m
+      - alert: SolverUnmatchedSpendsDropped
+        # A spend the executor's store saw (someone else spent a note it
+        # holds) waited 30 minutes for its order row and was given up
+        # (docs/wallet-orders.md). Counted when given up, so one is enough.
+        expr: increase(solver_executor_unmatched_spends_dropped_total[1h]) > 0
         labels: {severity: warn}
         annotations:
-          summary: "solver {{ $labels.instance }}: spends of private remainders matched no order row for 30 minutes"
+          summary: "solver {{ $labels.instance }}: a spend of a note in the executor's store was given up without its order row"

@@ -6,7 +6,9 @@ use std::collections::HashSet;
 
 use miden_protocol::account::AccountId;
 use miden_protocol::asset::FungibleAsset;
-use miden_protocol::crypto::utils::{BudgetedReader, ByteReader, Deserializable, SliceReader};
+use miden_protocol::crypto::utils::{
+    BudgetedReader, ByteReader, Deserializable, DeserializationError, SliceReader,
+};
 use miden_protocol::note::{Note, NoteId, NoteType};
 use miden_standards::note::PswapNote;
 
@@ -48,16 +50,24 @@ impl Invalid {
     }
 }
 
+/// One whole note, decoded within [`DECODE_BUDGET`], nothing left over.
+fn decode_note(bytes: &[u8]) -> Result<Note, DeserializationError> {
+    let mut reader = BudgetedReader::new(SliceReader::new(bytes), DECODE_BUDGET);
+    let note = Note::read_from(&mut reader)?;
+    if reader.has_more_bytes() {
+        return Err(DeserializationError::InvalidValue(
+            "bytes after the note".into(),
+        ));
+    }
+    Ok(note)
+}
+
 /// Structural checks: no state, no network. Bytes from anyone.
 pub fn check_structure(bytes: &[u8], solver_id: AccountId) -> Result<CheckedNote, Invalid> {
     if bytes.len() > MAX_NOTE_BYTES {
         return Err(Invalid::TooLarge);
     }
-    let mut reader = BudgetedReader::new(SliceReader::new(bytes), DECODE_BUDGET);
-    let note = Note::read_from(&mut reader).map_err(|_| Invalid::NotANote)?;
-    if reader.has_more_bytes() {
-        return Err(Invalid::NotANote);
-    }
+    let note = decode_note(bytes).map_err(|_| Invalid::NotANote)?;
     let pswap = PswapNote::try_from(&note).map_err(|_| Invalid::NotStandardPswap)?;
     // Rebuilt from its parsed fields, a standard PSWAP is the same note: this
     // refuses any script, storage or metadata the standard does not produce.
@@ -154,10 +164,49 @@ mod tests {
             check_structure(&huge, solver()).unwrap_err(),
             Invalid::TooLarge
         );
-        // A tiny body whose length fields ask for gigabytes fails inside the
-        // budget instead of allocating.
-        let lying = [0xFFu8; 64];
-        assert!(check_structure(&lying, solver()).is_err());
+    }
+
+    #[test]
+    fn a_length_field_asking_for_more_than_the_budget_is_refused_before_reading() {
+        // A real order whose storage length says 65,535 items (512 KiB):
+        // the budget refuses the count itself; without it the reader would
+        // go on until the bytes run out.
+        let note = order_of(6, Side::Sell, 100, 50, NoteType::Private);
+        let mut bytes = note.to_bytes();
+        let storage = note.recipient().storage().to_bytes();
+        let at = bytes
+            .windows(storage.len())
+            .position(|window| window == storage.as_slice())
+            .expect("the storage is in the note's bytes");
+        bytes[at..at + 2].copy_from_slice(&u16::MAX.to_le_bytes());
+        let error = decode_note(&bytes).unwrap_err().to_string();
+        assert!(
+            error.contains("reader can provide at most"),
+            "refused by the budget, not by running out of bytes: {error}"
+        );
+        assert_eq!(
+            check_structure(&bytes, solver()).unwrap_err(),
+            Invalid::NotANote
+        );
+    }
+
+    #[test]
+    fn a_standard_pswap_with_other_metadata_is_refused() {
+        use miden_protocol::note::{NoteTag, PartialNoteMetadata};
+        let note = order_of(7, Side::Sell, 100, 50, NoteType::Private);
+        let metadata = note.metadata();
+        let other_tag = NoteTag::new(u32::from(metadata.tag()) ^ 1);
+        let changed = Note::new(
+            note.assets().clone(),
+            PartialNoteMetadata::new(metadata.sender(), metadata.note_type()).with_tag(other_tag),
+            note.recipient().clone(),
+        );
+        // It still parses as a PSWAP: only the rebuilt ID tells it apart.
+        assert!(PswapNote::try_from(&changed).is_ok());
+        assert_eq!(
+            check_structure(&changed.to_bytes(), solver()).unwrap_err(),
+            Invalid::NotStandardPswap
+        );
     }
 
     #[test]

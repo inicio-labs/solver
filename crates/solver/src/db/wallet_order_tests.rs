@@ -176,7 +176,12 @@ fn a_door_order_joins_the_queue_without_moving_the_sync_cursor() -> Result<()> {
             .select(sync_state::last_fetched_block)
             .first(conn)?)
     };
+    // Away from the default, so a door that wrote any value shows.
+    diesel::update(sync_state::table.find(1_i16))
+        .set(sync_state::last_fetched_block.eq(41_i64))
+        .execute(conn)?;
     let before = cursor(conn)?;
+    assert_eq!(before, 41);
     let note = order(7, Side::Sell, 100, 50);
     let update = conn.transaction::<_, DbError, _>(|conn| persist_door_order_tx(conn, &note))?;
     assert_eq!(update.active.len(), 1);

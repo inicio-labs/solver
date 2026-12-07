@@ -172,10 +172,18 @@ pub async fn run_ingest(
     // sync meanwhile. Only a fatal writer, a closed matcher channel, or a
     // failure that would repeat stops the pipeline.
     let mut unpersisted: Option<(SyncResult, u32)> = None;
+    let mut next_sync = tokio::time::Instant::now();
     'ingest: loop {
-        // Syncs keep a fixed rhythm: wallet orders between two syncs never
-        // move the next one.
-        let next_sync = tokio::time::Instant::now() + interval;
+        // Syncs keep a fixed rhythm: each is due one interval after the one
+        // before was due, so a wallet order that runs past a sync's due time
+        // makes that sync late, never the ones after it. A sync more than a
+        // whole interval late starts the rhythm again from now.
+        let now = tokio::time::Instant::now();
+        next_sync = if next_sync + interval > now {
+            next_sync + interval
+        } else {
+            now + interval
+        };
         let sync = match unpersisted.take() {
             Some(retry) => Some(retry),
             None => match client.lock().await.sync_state().await {
@@ -220,10 +228,12 @@ pub async fn run_ingest(
         // time — so cancellation is still effectively instant in practice.
         // Wallet orders are served here, a few per gap, on this thread: the
         // import and the save run between two syncs, so no sync sees a
-        // note's spend before its order row exists.
+        // note's spend before its order row exists. `biased` puts the due
+        // sync before a waiting order: no order starts once the sync is due.
         let mut served = 0;
         loop {
             tokio::select! {
+                biased;
                 _ = cancel.cancelled() => break 'ingest,
                 _ = tokio::time::sleep_until(next_sync) => break,
                 request = next_door_request(&mut door), if served < door::MAX_PER_GAP => {

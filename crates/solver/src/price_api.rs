@@ -128,16 +128,44 @@ pub struct QuoteContext {
     /// Next-batch ETA (secs) = ceil((sync + trigger + proving + block)/1000).
     swap_eta_secs: u64,
     verdict_terms: VerdictTerms,
+    /// The clearing pairs as `(base, quote)`, for the wallet order door.
+    traded: HashSet<(AccountId, AccountId)>,
 }
 
 impl QuoteContext {
+    /// Whether the solver clears `pair` (either order), for the wallet order
+    /// door. False for every pair until the solver's context arrives.
+    pub fn trades(&self, pair: (AccountId, AccountId)) -> bool {
+        crate::wallet_order::pair_traded(pair, &self.traded)
+    }
+
+    /// Whether the solver's context has arrived (it always lists a pair).
+    pub fn is_known(&self) -> bool {
+        !self.traded.is_empty()
+    }
+
+    /// An otherwise empty context that clears `traded`.
+    #[cfg(test)]
+    pub(crate) fn trading(traded: HashSet<(AccountId, AccountId)>) -> Self {
+        Self {
+            traded,
+            ..Self::empty()
+        }
+    }
+
     pub fn new(terms: &AnswerTerms, tokens: Vec<RegisteredTokenRow>, markets: &MarketPlan) -> Self {
         let tokens = tokens
             .into_iter()
             .filter_map(|row| Some((row.token().ok()?, row)))
             .collect();
         let pairs = PairsResponse::new(markets, &tokens);
+        let traded = markets
+            .clearing_markets()
+            .iter()
+            .map(|market| (market.base, market.quote))
+            .collect();
         Self {
+            traded,
             tokens,
             pairs,
             vs_currency: terms.vs_currency.clone(),
@@ -170,6 +198,7 @@ impl QuoteContext {
                 fee_ppm: 0,
                 tolerance_bps: 0,
             },
+            traded: HashSet::new(),
         }
     }
 }

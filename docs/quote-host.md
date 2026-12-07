@@ -129,7 +129,7 @@ gives what they run: [`deploy/quote-host/`](../deploy/quote-host/).
 
 | Security group | Inbound | Outbound |
 |---|---|---|
-| `quote-sg` (the quote host) | 7070-7071 (feed) and 7072-7073 (order link, docs/wallet-orders.md) from `solver-sg`; 8080-8081 from `alb-sg` | VPC endpoints only: SSM (sessions), Elastic Load Balancing (`deploy.sh`), S3 (builds), and the monitoring backend the local agent writes to. With `[orders]` on: also the Miden node's RPC, through a NAT with its own egress IP (wallet orders must not use the solver's node rate budget) |
+| `quote-sg` (the quote host) | 7070-7071 (feed) and 7072-7073 (order link, docs/wallet-orders.md) from `solver-sg`; 8080-8081 from `alb-sg` | VPC endpoints only: SSM (sessions), Elastic Load Balancing (`deploy.sh`), S3 (builds), and the monitoring backend the local agent writes to. With `[orders]` on: also the Miden node's RPC, through a NAT with its own egress IP (wallet orders must not use the solver's node rate budget). A security group cannot name a host, so this rule is 443 to anywhere: a DNS Firewall allow-list for the node's host name (or a VPC-internal proxy) keeps the host that parses public bodies to the node only |
 | `solver-sg` (the solver) | its API port from `alb-sg` until the port is closed (cutover step 5); **no** rule naming `quote-sg` | 7070-7073 to `quote-sg` |
 | `alb-sg` | 443 from CloudFront's origin-facing prefix list | 8080-8081 to `quote-sg` |
 

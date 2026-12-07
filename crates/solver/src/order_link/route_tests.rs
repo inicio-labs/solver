@@ -1,6 +1,8 @@
 //! The quote host's order door over HTTP: a mock node, a real order link and
 //! a fake solver door behind it.
 
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,7 +18,7 @@ use miden_protocol::testing::account_id::ACCOUNT_ID_REGULAR_PRIVATE_ACCOUNT_UPDA
 use miden_testing::MockChain;
 use serde_json::Value;
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::host::OrderLink;
@@ -25,6 +27,8 @@ use super::route::{orders_router, OrdersDoor};
 use super::solver::{run, Linking};
 use super::PROTOCOL;
 use crate::db::postgres_test::{order_of, Side};
+use crate::price_api::QuoteContext;
+use crate::types::TokenId;
 use crate::wallet_order::door::{DoorAnswer, DoorRequest};
 use crate::wallet_order::MAX_NOTE_BYTES;
 
@@ -36,14 +40,31 @@ fn solver() -> miden_protocol::account::AccountId {
 
 struct Rig {
     server: TestServer,
+    door: OrdersDoor,
     cancel: CancellationToken,
     committed: Note,
+    /// Orders that reached the solver's ingest.
+    asked: Arc<AtomicUsize>,
+    context: watch::Sender<Arc<QuoteContext>>,
+}
+
+/// The pair `note` trades.
+fn pair_of(note: &Note) -> (TokenId, TokenId) {
+    crate::wallet_order::check_structure(&note.to_bytes(), solver())
+        .unwrap()
+        .pair
 }
 
 /// A door whose node holds `committed`, linked (unless `link` is false) to a
-/// solver whose ingest answers every order as live.
+/// solver whose ingest answers every order as live, and that trades
+/// `committed`'s pair.
 async fn rig(link: bool, genesis_matches: bool) -> Rig {
+    rig_with(link, genesis_matches, true).await
+}
+
+async fn rig_with(link: bool, genesis_matches: bool, names_account: bool) -> Rig {
     let committed = order_of(1, Side::Sell, 100, 50, NoteType::Private);
+    let asked = Arc::new(AtomicUsize::new(0));
     let mut builder = MockChain::builder();
     builder.add_output_note(miden_protocol::transaction::RawOutputNote::Full(
         committed.clone(),
@@ -67,8 +88,10 @@ async fn rig(link: bool, genesis_matches: bool) -> Rig {
             }
         });
         let (door_tx, mut door) = mpsc::channel::<DoorRequest>(4);
+        let asked = asked.clone();
         tokio::spawn(async move {
             while let Some(request) = door.recv().await {
+                asked.fetch_add(1, Ordering::Relaxed);
                 let id = crate::wallet_order::check_structure(&request.note, solver())
                     .unwrap()
                     .id;
@@ -90,7 +113,11 @@ async fn rig(link: bool, genesis_matches: bool) -> Rig {
                     nonce: 1,
                     build: "test".into(),
                     genesis,
-                    solver_account: <[u8; 15]>::from(solver()).to_vec(),
+                    solver_account: if names_account {
+                        <[u8; 15]>::from(solver()).to_vec()
+                    } else {
+                        Vec::new()
+                    },
                 },
                 solver_id: solver(),
                 door: door_tx,
@@ -106,11 +133,19 @@ async fn rig(link: bool, genesis_matches: bool) -> Rig {
         assert!(order_link.linked());
     }
     let node: Arc<dyn NodeRpcClient> = rpc;
-    let server = TestServer::new(orders_router(OrdersDoor::new(order_link, node)));
+    let (context, context_rx) =
+        watch::channel(Arc::new(QuoteContext::trading(HashSet::from([pair_of(
+            &committed,
+        )]))));
+    let door = OrdersDoor::new(order_link, node, Duration::from_secs(2), context_rx);
+    let server = TestServer::new(orders_router(door.clone()));
     Rig {
         server,
+        door,
         cancel,
         committed,
+        asked,
+        context,
     }
 }
 
@@ -158,6 +193,9 @@ async fn junk_is_400_and_wrong_bodies_are_413_and_415() {
     assert_eq!(body["reason"], "not_a_note");
     let response = post(&rig, vec![0; MAX_NOTE_BYTES + 1]).await;
     response.assert_status(StatusCode::PAYLOAD_TOO_LARGE);
+    let body: Value = response.json();
+    assert_eq!(body["error"], "too_large");
+    assert_eq!(response.header(header::CACHE_CONTROL), "no-store");
     let response = rig
         .server
         .post("/v1/orders")
@@ -165,6 +203,14 @@ async fn junk_is_400_and_wrong_bodies_are_413_and_415() {
         .bytes(Bytes::from(rig.committed.to_bytes()))
         .await;
     response.assert_status(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    // The media type is not case-sensitive, and parameters are fine.
+    let response = rig
+        .server
+        .post("/v1/orders")
+        .content_type("Application/Octet-Stream; charset=binary")
+        .bytes(Bytes::from(rig.committed.to_bytes()))
+        .await;
+    response.assert_status_ok();
     rig.cancel.cancel();
 }
 
@@ -178,6 +224,14 @@ async fn without_a_solver_or_on_another_network_the_door_is_closed() {
     assert_eq!(body["reason"], "no_solver");
     let open: Value = rig.server.get("/v1/orders").await.json();
     assert_eq!(open["open"], false);
+    assert_eq!(open["reason"], "no_solver");
+
+    // A solver whose hello named no account cannot take orders either.
+    let rig = rig_with(true, true, false).await;
+    let open: Value = rig.server.get("/v1/orders").await.json();
+    assert_eq!(open["open"], false);
+    assert_eq!(open["reason"], "no_solver");
+    rig.cancel.cancel();
 
     let rig = rig_other_network().await;
     let response = post(&rig, rig.committed.to_bytes()).await;
@@ -225,4 +279,83 @@ async fn browsers_may_post_and_read_retry_after() {
         exposed.to_str().unwrap().contains("retry-after"),
         "{exposed:?}"
     );
+}
+
+#[tokio::test]
+async fn an_untraded_pair_is_422_remembered_and_never_reaches_the_node_or_solver() {
+    let rig = rig(true, true).await;
+    rig.context
+        .send(Arc::new(QuoteContext::trading(HashSet::from([(
+            solver(),
+            solver(),
+        )]))))
+        .unwrap();
+    for _ in 0..2 {
+        let response = post(&rig, rig.committed.to_bytes()).await;
+        response.assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value = response.json();
+        assert_eq!(body["error"], "pair_not_traded");
+        assert_eq!(body["noteId"], rig.committed.id().to_hex());
+    }
+    // Remembered for its minute: once the pair trades, the note still gets
+    // the old answer until then.
+    rig.context
+        .send(Arc::new(QuoteContext::trading(HashSet::from([pair_of(
+            &rig.committed,
+        )]))))
+        .unwrap();
+    let response = post(&rig, rig.committed.to_bytes()).await;
+    response.assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(rig.asked.load(Ordering::Relaxed), 0);
+    rig.cancel.cancel();
+}
+
+#[tokio::test]
+async fn before_the_solvers_context_arrives_the_door_says_not_ready() {
+    let rig = rig(true, true).await;
+    rig.context.send(Arc::new(QuoteContext::empty())).unwrap();
+    let response = post(&rig, rig.committed.to_bytes()).await;
+    response.assert_status(StatusCode::SERVICE_UNAVAILABLE);
+    let body: Value = response.json();
+    assert_eq!(body["reason"], "not_ready");
+    assert_eq!(rig.asked.load(Ordering::Relaxed), 0);
+    rig.cancel.cancel();
+}
+
+#[tokio::test]
+async fn an_answer_is_reused_for_two_seconds() {
+    let rig = rig(true, true).await;
+    for _ in 0..3 {
+        post(&rig, rig.committed.to_bytes())
+            .await
+            .assert_status_ok();
+    }
+    assert_eq!(
+        rig.asked.load(Ordering::Relaxed),
+        1,
+        "asked the solver once"
+    );
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    post(&rig, rig.committed.to_bytes())
+        .await
+        .assert_status_ok();
+    assert_eq!(rig.asked.load(Ordering::Relaxed), 2, "asked again after it");
+    rig.cancel.cancel();
+}
+
+#[tokio::test]
+async fn past_sixty_four_requests_the_door_is_429_with_retry_after() {
+    let rig = rig(true, true).await;
+    // The documented cap, written out: the contract is 64.
+    let held = rig.door.hold(63);
+    post(&rig, rig.committed.to_bytes())
+        .await
+        .assert_status_ok();
+    let _last = rig.door.hold(1);
+    let response = post(&rig, rig.committed.to_bytes()).await;
+    response.assert_status(StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.header(header::RETRY_AFTER), "1");
+    assert_eq!(response.header(header::CACHE_CONTROL), "no-store");
+    drop(held);
+    rig.cancel.cancel();
 }

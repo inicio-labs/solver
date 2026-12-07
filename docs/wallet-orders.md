@@ -38,18 +38,27 @@ again is the status check.
 |---|---|---|
 | 200 `{"noteId", "state"}`, state `live`, `settling` or `done` | we hold the order (`done`: filled, spent on chain, or already spent when it arrived) | stops |
 | 409 `{"noteId", "error": "not_in_block"}`, `Retry-After: 2` | the note is not in a block yet | retries; gives up after about 30 s |
-| 400 `{"noteId"?, "error": "invalid", "reason"}` | the note can never be taken: `too_large`, `not_a_note`, `not_standard_pswap`, `same_token`, `zero_amount`, `unfillable`, `own_order` | stops |
-| 413 / 415 | body too large / not `application/octet-stream` | fixes the request |
+| 400 `{"noteId"?, "error": "invalid", "reason"}` | the note can never be taken: `not_a_note`, `not_standard_pswap`, `same_token`, `zero_amount`, `unfillable`, `own_order` | stops |
+| 422 `{"noteId", "error": "pair_not_traded"}` | the solver does not clear this pair (the same answer for a minute) | stops; the user reclaims |
+| 413 `{"error": "too_large"}` | the body is over 4096 bytes | stops |
+| 415 `{"error": "content_type"}` | not `application/octet-stream` | fixes the request |
 | 429 `{"error": "busy"}`, `Retry-After` | too many requests in flight | retries later |
-| 503 `{"noteId"?, "error": "unavailable", "reason"}`, `Retry-After` | anything retryable: `no_solver`, `wrong_network`, `node_unavailable`, `solver_slow`, `behind`, `pair_not_traded`, `unavailable` | retries later |
+| 503 `{"noteId"?, "error": "unavailable", "reason"}`, `Retry-After` | anything retryable: `no_solver`, `wrong_network`, `node_unavailable`, `not_ready`, `solver_slow`, `behind`, `unavailable`, `timeout` | retries after `Retry-After` |
 | 403, 408, 502, 504 | from CloudFront, the WAF or the load balancer | retries later |
 
-`GET /v1/orders` answers `{"open": true|false}`: whether a solver is linked
-and the quote host's node is on its network. A wallet checks it before it
+Retrying has a bound: a wallet that has had no 200 for 5 minutes stops,
+tells the user the order was not taken, and offers to reclaim the note (the
+funds are in it). Posting it again later is safe.
+
+`GET /v1/orders` answers `{"open": true}` or `{"open": false, "reason"}` with
+a reason from the 503 list: whether a solver is linked and named its account,
+and whether the quote host's node is up and on its network (read again every
+minute, at once after a failed node call). A wallet checks it before it
 signs: funds are locked in the note from then on.
 
-Answers are not cached (`Cache-Control: no-store`). CORS allows any origin,
-`GET` and `POST`, the `Content-Type` header, and exposes `Retry-After`.
+Answers are not cached (`Cache-Control: no-store`, on every answer of this
+route). CORS allows any origin, `GET` and `POST`, the `Content-Type` header,
+and exposes `Retry-After`.
 
 The wallet tracks its own payback and remainder notes (miden-client's PSWAP
 tracking); the door sends nothing about them.
@@ -76,28 +85,74 @@ listen = "0.0.0.0:7072"   # 7073 on green
 
 [node]
 endpoint = "https://rpc.testnet.miden.io"
-timeout_ms = 2000
+timeout_ms = 2000         # each node call; 100 to 2000
 ```
+
+The slot files in `deploy/quote-host/` carry no `[orders]` block while wallet
+orders are off. Before rolling either side back past the release that added
+these keys, take them out (`[orders]` and `[node]` on the quote host,
+`orders` and `orders_endpoints` in `solver.toml`): older binaries refuse
+unknown keys and would not start.
+
+## Switching on
+
+Prerequisites, all before `[orders] enabled = true` anywhere:
+
+1. Security groups: 7072-7073 on `quote-sg` from `solver-sg` only.
+2. The quote host's egress to the node: a NAT with its own egress IP, and a
+   DNS Firewall allow-list for the node's host name (or a VPC-internal proxy),
+   so the host that parses public bodies reaches only the node
+   (docs/quote-host.md, Network).
+3. The load balancer accepts only requests carrying our CloudFront
+   distribution's secret origin header.
+4. The WAF's rate rule covers `POST /v1/orders` per client IP, and its block
+   answer carries CORS headers.
+5. CloudFront behaviour for `/v1/orders`: `GET`, `POST` and `OPTIONS` allowed,
+   caching disabled, `Origin` and the preflight headers
+   (`Access-Control-Request-Method`, `Access-Control-Request-Headers`)
+   forwarded to the origin.
+6. The alerts below are loaded.
+
+Then, in order:
+
+1. Each slot's TOML gets the `[orders]` and `[node]` blocks; they take
+   effect at the next `deploy.sh` of that slot (deploy both).
+2. The solver: `quote_feed.orders = true` and `orders_endpoints`, then a
+   restart (read at start). `quote_order_link_linked` goes to 1 on the
+   serving slot.
+3. `GET /v1/orders` through CloudFront answers `{"open": true}`.
+
 
 ## Operations
 
 - Ports 7072-7073 on `quote-sg` from `solver-sg`; the quote host reaches the
   node through a NAT with its own egress IP (docs/quote-host.md, Network).
-- The load balancer accepts only our CloudFront distribution's secret origin
-  header; the WAF's rate rule covers `POST /v1/orders`, and its block answer
-  carries CORS headers. CloudFront forwards the body and caches nothing here.
-- Alerts: `quote_order_link_linked` 0 for a minute on the serving slot;
-  `solver_executor_unmatched_spends` above 0 for 30 minutes; the request
-  counters of `/v1/orders` by status.
-- Switch off: `quote_feed.orders = false` on the solver, `[orders] enabled =
-  false` on the quote host. Orders already taken stay in the book and are
+- The edge rules in "Switching on" stay in place while the door is on:
+  without the secret origin header anyone can put their own CloudFront in
+  front of the load balancer and skip our WAF; without the rate rule one
+  client can hold all 64 request slots, drive the node lookups, and fill
+  ingest's door.
+- Alerts (`deploy/quote-host/alerts.yml`): `QuoteHostOrderLinkDown`
+  (`quote_order_link_linked` 0 for a minute on the serving slot) and
+  `SolverUnmatchedSpendsDropped` (a spend the executor's store saw was given
+  up after 30 minutes without its order row). The request counters of
+  `/v1/orders` by status are on the dashboard, not alerted.
+- Switch off: `[orders] enabled = false` on the quote host's slots (deploy
+  both), then `quote_feed.orders = false` on the solver. Orders already taken stay in the book and are
   watched. Never run a solver older than the change that stops routing private
   notes to outside DEXes once private orders exist.
 
 ## Accepted risks
 
-- The order link is protected by the security group only (no shared secret):
-  anything that can reach the port could pose as the solver.
+- The order link is protected by the security group only (no shared secret,
+  no TLS). Anything that can reach ports 7072-7073 can send a hello with the
+  largest owner epoch and then: lock the real solver out for as long as it
+  holds the link; read every wallet order sent to the door, private notes'
+  full contents included (enough to fill them at the user's price); answer
+  `live` so wallets stop retrying; and keep `quote_order_link_linked` at 1 so
+  no alert fires. The host logs each accepted link's peer address. A
+  pre-shared key over the hello (or mTLS) closes this, and is the next step
+  if the link ever leaves one VPC.
 - After a lost store file, ingest re-imports private orders at startup, so some
   private remainders have two watchers until they are done.
 - A maker's own claimed order posted through this door would become a maker

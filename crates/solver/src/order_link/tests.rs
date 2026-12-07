@@ -251,3 +251,20 @@ async fn a_peer_that_trickles_bytes_without_a_hello_is_dropped() {
     assert!(started.elapsed() < super::SILENCE + Duration::from_secs(2));
     rig.cancel.cancel();
 }
+
+#[tokio::test]
+async fn a_solver_on_another_network_is_never_linked() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let link = OrderLink::default();
+    let cancel = CancellationToken::new();
+    tokio::spawn({
+        let (link, cancel) = (link.clone(), cancel.clone());
+        async move { link.serve(listener, "mainnet".into(), 2, cancel).await }
+    });
+    let (door_tx, _door) = mpsc::channel(4);
+    start_solver(&addr, 1, door_tx, &cancel);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!link.linked(), "a testnet solver linked to a mainnet host");
+    cancel.cancel();
+}

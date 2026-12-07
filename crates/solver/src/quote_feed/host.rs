@@ -188,6 +188,15 @@ impl HostConfig {
             ("feed.silence_ms", self.feed.silence_ms, 2_001, 600_000),
             // Above the solver's one-second heartbeat, with room for lag.
             ("feed.stale_ms", self.feed.stale_ms, 1_500, 600_000),
+            // Each node call of the order door; two of them and the solver's
+            // five seconds fit the request's nine.
+            ("node.timeout_ms", self.node.timeout_ms, 100, 2_000),
+            (
+                "orders.max_connections",
+                self.orders.max_connections as u64,
+                1,
+                16,
+            ),
             // At least `feed.stale_ms`: checked below.
             (
                 "feed.ready_stale_ms",
@@ -375,6 +384,8 @@ pub async fn run_host(config: HostConfig, cancel: CancellationToken) -> Result<(
         crate::order_link::route::orders_router(crate::order_link::route::OrdersDoor::new(
             parts.orders.clone(),
             node,
+            Duration::from_millis(config.node.timeout_ms),
+            parts.outputs.context.subscribe(),
         ))
     } else {
         axum::Router::new()

@@ -103,9 +103,15 @@ pub trait MidenClient {
     /// syncs report their spends, and says whether each was spent already.
     /// The client keeps a note our transaction created as an input note only
     /// when it could fill it from the solver's vault, so a leftover must be
-    /// added explicitly to be watched. The default, for clients without a
-    /// store, only checks the nullifiers.
-    async fn admit_committed(&mut self, notes: &[Note]) -> ChainResult<HashMap<NoteId, Admission>> {
+    /// added explicitly to be watched. With `only_synced`, a note in a block
+    /// this client has not synced yet is left out ([`Admission::Behind`]):
+    /// adding it would make the next sync fetch its tag's notes. The
+    /// default, for clients without a store, only checks the nullifiers.
+    async fn admit_committed(
+        &mut self,
+        notes: &[Note],
+        _only_synced: bool,
+    ) -> ChainResult<HashMap<NoteId, Admission>> {
         let spent = self.check_consumed_notes(notes).await?;
         Ok(notes
             .iter()
@@ -138,6 +144,8 @@ pub enum Admission {
     Spent,
     /// The node has no block holding it yet.
     NotInBlock,
+    /// In a block this client has not synced yet; not added.
+    Behind,
 }
 
 /// Run the note ingestion loop.
@@ -520,7 +528,11 @@ impl MidenClient for MidenClientAdapter {
         Ok(header.block_num())
     }
 
-    async fn admit_committed(&mut self, notes: &[Note]) -> ChainResult<HashMap<NoteId, Admission>> {
+    async fn admit_committed(
+        &mut self,
+        notes: &[Note],
+        only_synced: bool,
+    ) -> ChainResult<HashMap<NoteId, Admission>> {
         let ids: Vec<NoteId> = notes.iter().map(Note::id).collect();
         let mut found = HashMap::new();
         for chunk in ids.chunks(miden_protocol::MAX_INPUT_NOTES_PER_TX) {
@@ -529,6 +541,17 @@ impl MidenClient for MidenClientAdapter {
             }
         }
         let mut client = self.client.lock().await;
+        let mut behind = HashSet::new();
+        if only_synced {
+            let height = client.get_sync_height().await?;
+            found.retain(|id, proof| {
+                let synced = proof.location().block_num() <= height;
+                if !synced {
+                    behind.insert(*id);
+                }
+                synced
+            });
+        }
         let files: Vec<NoteFile> = notes
             .iter()
             .filter_map(|note| {
@@ -548,8 +571,17 @@ impl MidenClient for MidenClientAdapter {
         let records = client
             .get_input_notes(miden_client::store::NoteFilter::List(admitted))
             .await?;
-        let mut answers: HashMap<NoteId, Admission> =
-            ids.iter().map(|id| (*id, Admission::NotInBlock)).collect();
+        let mut answers: HashMap<NoteId, Admission> = ids
+            .iter()
+            .map(|id| {
+                let admission = if behind.contains(id) {
+                    Admission::Behind
+                } else {
+                    Admission::NotInBlock
+                };
+                (*id, admission)
+            })
+            .collect();
         for record in records {
             let Some(id) = record.id() else { continue };
             let admission = if record.is_consumed() {

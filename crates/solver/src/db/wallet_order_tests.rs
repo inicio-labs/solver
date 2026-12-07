@@ -93,3 +93,39 @@ fn retiring_nothing_writes_nothing() -> Result<()> {
     assert!(seen.is_empty());
     Ok(())
 }
+
+#[test]
+#[ignore = "requires SOLVER_TEST_DATABASE_URL"]
+fn a_row_that_does_not_decode_never_holds_up_the_others() -> Result<()> {
+    use super::postgres_schema::orders;
+    let mut schema = TestSchema::migrated()?;
+    let conn = &mut schema.conn;
+    let broken = order(20, Side::Sell, 100, 50);
+    let good = order(21, Side::Sell, 100, 50);
+    conn.transaction::<_, DbError, _>(|conn| {
+        insert_orders_batch_tx(
+            conn,
+            &[
+                NewOrderRow::parsed(&broken, 1)?,
+                NewOrderRow::parsed(&good, 1)?,
+            ],
+            1,
+        )
+    })?;
+    diesel::update(orders::table.find(id(&broken)))
+        .set(orders::raw_data.eq(vec![0xFF_u8; 8]))
+        .execute(conn)?;
+
+    let (update, seen) = conn.transaction::<_, DbError, _>(|conn| {
+        retire_spent_private_orders_tx(conn, &[id(&broken), id(&good)])
+    })?;
+
+    assert_eq!(update.removed, vec![good.id()]);
+    assert_eq!(status(conn, &good)?.as_deref(), Some("onchain_nullified"));
+    assert_eq!(status(conn, &broken)?.as_deref(), Some("active"));
+    assert!(
+        seen.contains(&id(&broken)),
+        "it has a row, so it is not retried"
+    );
+    Ok(())
+}

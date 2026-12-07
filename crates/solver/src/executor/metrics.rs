@@ -44,6 +44,8 @@ static EXTERNAL_SPENDS: AtomicU64 = AtomicU64::new(0);
 /// Spends the executor's store saw someone else make that match no order row
 /// yet, retried on later syncs.
 static UNMATCHED_SPENDS: AtomicU64 = AtomicU64::new(0);
+/// Such spends given up: no order row after 30 minutes, or over the cap.
+static UNMATCHED_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Where a settlement failed before it was submitted.
 #[derive(
@@ -331,10 +333,18 @@ pub(crate) fn record_external_spends(retired: usize, unmatched: usize) {
     UNMATCHED_SPENDS.store(unmatched as u64, Ordering::Relaxed);
 }
 
-pub(crate) fn external_spends() -> (u64, u64) {
+/// Spends that waited too long for their order row (or were over the cap)
+/// and were given up.
+pub(crate) fn count_unmatched_dropped(dropped: usize) {
+    UNMATCHED_DROPPED.fetch_add(dropped as u64, Ordering::Relaxed);
+}
+
+/// `(retired, waiting, given up)`.
+pub(crate) fn external_spends() -> (u64, u64, u64) {
     (
         EXTERNAL_SPENDS.load(Ordering::Relaxed),
         UNMATCHED_SPENDS.load(Ordering::Relaxed),
+        UNMATCHED_DROPPED.load(Ordering::Relaxed),
     )
 }
 

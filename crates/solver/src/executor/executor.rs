@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use consume_script::ConsumeAssetScript;
 use miden_client::note::NoteType;
-use miden_client::store::TransactionFilter;
+use miden_client::store::{NoteFilter, TransactionFilter};
 use miden_client::transaction::{
     DiscardCause, NoteArgs, TransactionRequest, TransactionRequestBuilder, TransactionResult,
     TransactionStatus,
@@ -867,23 +867,41 @@ async fn claim_incoming_funds(
     miden_adapter: &Arc<Mutex<dyn MidenClient>>,
     solver_id: AccountId,
 ) -> ExecResult<usize> {
-    let records = client
-        .lock()
-        .await
-        .get_consumable_notes(Some(solver_id))
-        .await?;
-    if records.is_empty() {
-        return Ok(0);
-    }
-    let notes: Vec<Note> = records
-        .into_iter()
-        .filter(|(_, statuses)| {
-            statuses
-                .iter()
-                .any(|(account, status)| *account == solver_id && spendable_now(status))
-        })
-        .filter_map(|(record, _)| TryInto::<Note>::try_into(record).ok())
-        .collect();
+    // Only P2ID/P2IDE notes are screened: the store also holds every private
+    // remainder our settlements created, and screening runs a trial
+    // transaction per note (`get_consumable_notes` would screen them all).
+    let notes = {
+        let client = client.lock().await;
+        let (p2id, p2ide) = (P2idNote::script_root(), P2ideNote::script_root());
+        let payments: Vec<Note> = client
+            .get_input_notes(NoteFilter::Committed)
+            .await?
+            .into_iter()
+            .filter_map(|record| TryInto::<Note>::try_into(record).ok())
+            .filter(|note| {
+                let root = note.recipient().script().root();
+                root == p2id || root == p2ide
+            })
+            .collect();
+        if payments.is_empty() {
+            return Ok(0);
+        }
+        let statuses = client
+            .note_screener()
+            .get_batch_consumability_for_account(solver_id, &payments)
+            .await
+            .map_err(ClientError::from)?;
+        payments
+            .into_iter()
+            .filter(|note| {
+                statuses.get(&note.id()).is_some_and(|statuses| {
+                    statuses
+                        .iter()
+                        .any(|(account, status)| *account == solver_id && spendable_now(status))
+                })
+            })
+            .collect::<Vec<Note>>()
+    };
     let fee = miden_adapter.lock().await.fee_parameters().await?;
     let notes = select_claimable(notes, fee);
     if notes.is_empty() {
@@ -907,7 +925,7 @@ async fn claim_incoming_funds(
 /// someone else: the client keeps a note our transaction created as an input
 /// note only when it could fill it from the solver's vault. A public one is
 /// ingest's, found by its tag, so only its nullifier is checked.
-async fn remainders_spent(
+pub(super) async fn remainders_spent(
     chain: &mut dyn MidenClient,
     remainders: &[Note],
 ) -> ChainResult<Option<HashSet<NoteId>>> {
@@ -921,7 +939,12 @@ async fn remainders_spent(
         chain.check_consumed_notes(&public).await?
     };
     if !private.is_empty() {
-        match chain.admit_committed(&private).await {
+        // Only from a block the executor's client has synced: importing a
+        // note above its sync height would make its next sync fetch every
+        // note with that tag (all PSWAPs of the pair). The client is usually
+        // a sync behind our own settlement, so the confirmation waits for its
+        // next sync (`engine.fetch_interval_ms`).
+        match chain.admit_committed(&private, true).await {
             Ok(admissions) => {
                 for (id, admission) in admissions {
                     match admission {
@@ -929,7 +952,14 @@ async fn remainders_spent(
                             spent.insert(id);
                         }
                         Admission::Unspent => {}
-                        Admission::NotInBlock => return Ok(None),
+                        Admission::NotInBlock => {
+                            tracing::warn!(note = %id, "a remainder is not in a block on our node yet; confirming next tick");
+                            return Ok(None);
+                        }
+                        Admission::Behind => {
+                            tracing::debug!(note = %id, "a remainder's block is not synced by the executor's client yet; confirming after its next sync");
+                            return Ok(None);
+                        }
                     }
                 }
             }
@@ -964,6 +994,30 @@ struct ExternalSpends {
 }
 
 impl ExternalSpends {
+    /// Adds this sync's spends, gives up those that waited too long (or the
+    /// oldest over the cap), and returns how many were given up.
+    fn admit(&mut self, consumed: &[NoteId], now: Instant) -> usize {
+        self.admit_capped(consumed, now, UNMATCHED_SPENDS_MAX)
+    }
+
+    fn admit_capped(&mut self, consumed: &[NoteId], now: Instant, max: usize) -> usize {
+        for id in consumed {
+            self.waiting.entry(*id).or_insert(now);
+        }
+        let before = self.waiting.len();
+        self.waiting
+            .retain(|_, since| now.duration_since(*since) < UNMATCHED_SPEND_TTL);
+        if self.waiting.len() > max {
+            let mut by_age: Vec<(NoteId, Instant)> =
+                self.waiting.iter().map(|(id, at)| (*id, *at)).collect();
+            by_age.sort_by_key(|(_, at)| *at);
+            for (id, _) in &by_age[..self.waiting.len() - max] {
+                self.waiting.remove(id);
+            }
+        }
+        before - self.waiting.len()
+    }
+
     async fn report(
         &mut self,
         chain: &Arc<Mutex<dyn MidenClient>>,
@@ -971,23 +1025,30 @@ impl ExternalSpends {
         book_tx: &mpsc::Sender<BookUpdate>,
         consumed: &[NoteId],
     ) {
-        let now = Instant::now();
-        for id in consumed {
-            self.waiting.entry(*id).or_insert(now);
+        let dropped = self.admit(consumed, Instant::now());
+        if dropped > 0 {
+            tracing::warn!(
+                dropped,
+                "spends of our private remainders matched no order row for 30 minutes; given up"
+            );
+            metrics::count_unmatched_dropped(dropped);
         }
-        self.waiting
-            .retain(|_, since| now.duration_since(*since) < UNMATCHED_SPEND_TTL);
-        if self.waiting.len() > UNMATCHED_SPENDS_MAX {
-            let mut by_age: Vec<(NoteId, Instant)> =
-                self.waiting.iter().map(|(id, at)| (*id, *at)).collect();
-            by_age.sort_by_key(|(_, at)| *at);
-            for (id, _) in &by_age[..self.waiting.len() - UNMATCHED_SPENDS_MAX] {
-                self.waiting.remove(id);
-            }
-        }
+        let retired = self.classify_and_retire(chain, pool, book_tx).await;
+        // Recorded on every path, failures included, so the gauge never
+        // keeps a stale value through an outage.
+        metrics::record_external_spends(retired, self.waiting.len());
+    }
+
+    /// Keeps the spends someone else made and retires their orders. Returns
+    /// how many orders were retired; a failure leaves everything waiting.
+    async fn classify_and_retire(
+        &mut self,
+        chain: &Arc<Mutex<dyn MidenClient>>,
+        pool: &DbPool,
+        book_tx: &mpsc::Sender<BookUpdate>,
+    ) -> usize {
         if self.waiting.is_empty() {
-            metrics::record_external_spends(0, 0);
-            return;
+            return 0;
         }
         let candidates: Vec<NoteId> = self.waiting.keys().copied().collect();
         let external: HashSet<NoteId> = match chain
@@ -999,13 +1060,12 @@ impl ExternalSpends {
             Ok(ids) => ids.into_iter().collect(),
             Err(error) => {
                 tracing::warn!(%error, "reading the executor store's spends failed; retrying after the next sync");
-                return;
+                return 0;
             }
         };
         self.waiting.retain(|id, _| external.contains(id));
         if self.waiting.is_empty() {
-            metrics::record_external_spends(0, 0);
-            return;
+            return 0;
         }
         let ids: Vec<Vec<u8>> = self
             .waiting
@@ -1026,10 +1086,11 @@ impl ExternalSpends {
                 if retired > 0 {
                     tracing::info!(retired, "retired private remainders someone else spent");
                 }
-                metrics::record_external_spends(retired, self.waiting.len());
+                retired
             }
             Err(error) => {
                 tracing::warn!(%error, "retiring spent private remainders failed; retrying after the next sync");
+                0
             }
         }
     }
@@ -1693,12 +1754,8 @@ impl Executor {
         let mut chain = self.miden_adapter.lock().await;
         let consumed_children = match remainders_spent(&mut *chain, &settlement.child_notes).await {
             Ok(Some(consumed)) => consumed,
-            Ok(None) => {
-                tracing::warn!(
-                    "a remainder is not in a block on our node yet; confirming next tick"
-                );
-                return Ok(false);
-            }
+            // Logged by `remainders_spent`, which knows why.
+            Ok(None) => return Ok(false),
             Err(error) => {
                 tracing::warn!(%error, "remainder check failed; confirming next tick");
                 return Ok(false);
@@ -1957,6 +2014,46 @@ mod claim_tests {
 
     fn ids(notes: &[Note]) -> Vec<NoteId> {
         notes.iter().map(Note::id).collect()
+    }
+
+    fn spend_ids(count: usize) -> Vec<NoteId> {
+        let mut rng = RandomCoin::new(Word::from([7u32, 0, 0, 0]));
+        (0..count)
+            .map(|_| p2id(fee_faucet(), 1, &mut rng).id())
+            .collect()
+    }
+
+    #[test]
+    fn an_unmatched_spend_waits_thirty_minutes_then_is_given_up() {
+        let [a, b] = spend_ids(2)[..] else {
+            unreachable!()
+        };
+        let start = Instant::now();
+        let mut spends = ExternalSpends::default();
+        assert_eq!(spends.admit(&[a], start), 0);
+        // Seen again later: it keeps its first time.
+        let almost = start + UNMATCHED_SPEND_TTL - Duration::from_secs(1);
+        assert_eq!(spends.admit(&[a, b], almost), 0);
+        assert_eq!(spends.waiting.len(), 2);
+        // At 30 minutes the first is given up; the second still waits.
+        assert_eq!(spends.admit(&[], start + UNMATCHED_SPEND_TTL), 1);
+        assert_eq!(spends.waiting.keys().copied().collect::<Vec<_>>(), vec![b]);
+    }
+
+    #[test]
+    fn over_the_cap_the_oldest_spends_go_first() {
+        let ids = spend_ids(3);
+        let start = Instant::now();
+        let mut spends = ExternalSpends::default();
+        for (age, id) in ids.iter().enumerate() {
+            let at = start + Duration::from_secs(age as u64);
+            assert_eq!(spends.admit_capped(&[*id], at, 2), usize::from(age == 2));
+        }
+        let mut kept: Vec<NoteId> = spends.waiting.keys().copied().collect();
+        kept.sort();
+        let mut newest = ids[1..].to_vec();
+        newest.sort();
+        assert_eq!(kept, newest);
     }
 
     #[test]

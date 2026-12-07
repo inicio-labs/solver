@@ -165,9 +165,13 @@ fn append_settlement_metrics(body: &mut String) {
         "solver_executor_reservation_stopped_input_total {}",
         crate::executor::metrics::reservation_stopped_inputs()
     );
-    let (retired, unmatched) = crate::executor::metrics::external_spends();
+    let (retired, unmatched, dropped) = crate::executor::metrics::external_spends();
     let _ = writeln!(body, "solver_executor_external_spends_total {retired}");
     let _ = writeln!(body, "solver_executor_unmatched_spends {unmatched}");
+    let _ = writeln!(
+        body,
+        "solver_executor_unmatched_spends_dropped_total {dropped}"
+    );
 }
 
 /// Numbers the ops agent's checks read: ticks (a stalled matcher stops them),

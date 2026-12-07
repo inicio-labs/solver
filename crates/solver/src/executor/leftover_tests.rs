@@ -226,8 +226,17 @@ async fn settle(w: &mut World, request: TransactionRequest) {
 }
 
 /// Bob fills half of Alice's order: Alice sells 120 USDC for 2 ETH, Bob sells
-/// 1 ETH for 60 USDC. Returns Alice's private remainder (60 USDC for 1 ETH).
+/// 1 ETH for 60 USDC. Returns Alice's private remainder (60 USDC for 1 ETH),
+/// after the executor's client synced the settlement's block.
 async fn half_fill(w: &mut World) -> Note {
+    let remainder = half_fill_unsynced(w).await;
+    w.exec.sync_state().await.unwrap();
+    remainder
+}
+
+/// As [`half_fill`], with the executor's client still a block behind the
+/// settlement, as it usually is when the executor learns of the commit.
+async fn half_fill_unsynced(w: &mut World) -> Note {
     let (alice, bob, usdc, eth) = (w.alice, w.bob, w.usdc, w.eth);
     let alice_order = order(
         w,
@@ -245,7 +254,6 @@ async fn half_fill(w: &mut World) -> Note {
     .await;
     let (request, remainders) = settlement(w.solver, &[(&bob_order, 60), (&alice_order, 1)]);
     settle(w, request).await;
-    w.exec.sync_state().await.unwrap();
     remainders[1].clone().expect("alice is half filled")
 }
 
@@ -276,7 +284,7 @@ async fn an_admitted_remainder_reclaimed_by_its_creator_is_reported_as_external(
             let remainder = half_fill(&mut w).await;
             let admitted = w
                 .exec
-                .admit_committed(std::slice::from_ref(&remainder))
+                .admit_committed(std::slice::from_ref(&remainder), false)
                 .await
                 .unwrap();
             assert_eq!(admitted[&remainder.id()], Admission::Unspent);
@@ -296,7 +304,7 @@ async fn our_own_fill_of_an_admitted_remainder_is_not_external() {
             let mut w = world().await;
             let remainder = half_fill(&mut w).await;
             w.exec
-                .admit_committed(std::slice::from_ref(&remainder))
+                .admit_committed(std::slice::from_ref(&remainder), false)
                 .await
                 .unwrap();
 
@@ -327,7 +335,7 @@ async fn a_remainder_spent_before_its_admission_is_admitted_as_spent() {
             alice_reclaims(&mut w, &remainder).await;
             let admitted = w
                 .exec
-                .admit_committed(std::slice::from_ref(&remainder))
+                .admit_committed(std::slice::from_ref(&remainder), false)
                 .await
                 .unwrap();
             assert_eq!(admitted[&remainder.id()], Admission::Spent);
@@ -362,10 +370,74 @@ async fn a_note_in_no_block_is_not_admitted() {
                 .unwrap();
             let admitted = w
                 .exec
-                .admit_committed(std::slice::from_ref(&never))
+                .admit_committed(std::slice::from_ref(&never), false)
                 .await
                 .unwrap();
             assert_eq!(admitted[&never.id()], Admission::NotInBlock);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_note_in_a_block_the_client_has_not_synced_is_behind() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut w = world().await;
+            let (alice, usdc, eth) = (w.alice, w.usdc, w.eth);
+            // On chain in a block the executor's client has not synced.
+            let fresh = order(
+                &mut w,
+                alice,
+                FungibleAsset::new(usdc, 10).unwrap(),
+                FungibleAsset::new(eth, 1).unwrap(),
+            )
+            .await;
+            let admitted = w
+                .exec
+                .admit_committed(std::slice::from_ref(&fresh), true)
+                .await
+                .unwrap();
+            assert_eq!(admitted[&fresh.id()], Admission::Behind);
+            w.exec.sync_state().await.unwrap();
+            let admitted = w
+                .exec
+                .admit_committed(std::slice::from_ref(&fresh), true)
+                .await
+                .unwrap();
+            assert_eq!(admitted[&fresh.id()], Admission::Unspent);
+        })
+        .await;
+}
+
+/// The confirmation waits for the executor's own sync: importing the remainder
+/// from a block its client has not synced would make that sync fetch every
+/// note of the pair's tag.
+#[tokio::test]
+async fn a_remainder_is_watched_only_once_the_executor_has_synced_its_block() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut w = world().await;
+            let remainder = half_fill_unsynced(&mut w).await;
+            let early =
+                super::executor::remainders_spent(&mut w.exec, std::slice::from_ref(&remainder))
+                    .await
+                    .unwrap();
+            assert_eq!(
+                early, None,
+                "not before the executor's client syncs the block"
+            );
+
+            w.exec.sync_state().await.unwrap();
+            let after =
+                super::executor::remainders_spent(&mut w.exec, std::slice::from_ref(&remainder))
+                    .await
+                    .unwrap();
+            assert_eq!(after, Some(std::collections::HashSet::new()));
+
+            // Now in the executor's store: a reclaim is reported as external.
+            alice_reclaims(&mut w, &remainder).await;
+            let (_, external) = next_spends(&mut w).await;
+            assert_eq!(external, vec![remainder.id()]);
         })
         .await;
 }

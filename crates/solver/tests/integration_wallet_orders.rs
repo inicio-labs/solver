@@ -117,24 +117,40 @@ async fn a_private_wallet_order_is_taken_half_filled_and_its_reclaimed_remainder
             };
 
             // The quote host's end of the order link, and a feed listener
-            // that only drains (the feed must be on for the link).
+            // that only drains (the feed must be on for the link). They run
+            // on their own thread, as the quote host runs in its own process:
+            // this thread proves transactions, which blocks it for seconds on
+            // a slow machine, and a host that sends nothing for five seconds
+            // loses the link.
             let link = OrderLink::default();
-            let link_listener = TcpListener::bind("127.0.0.1:0").await?;
+            let link_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
             let link_addr = link_listener.local_addr()?.to_string();
-            let feed_listener = TcpListener::bind("127.0.0.1:0").await?;
+            let feed_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
             let feed_addr = feed_listener.local_addr()?.to_string();
+            link_listener.set_nonblocking(true)?;
+            feed_listener.set_nonblocking(true)?;
             let host_cancel = CancellationToken::new();
-            tokio::spawn({
+            let host = std::thread::spawn({
                 let (link, cancel) = (link.clone(), host_cancel.clone());
-                async move { link.serve(link_listener, "testnet".into(), 2, cancel).await }
-            });
-            tokio::spawn(async move {
-                use tokio::io::AsyncReadExt;
-                while let Ok((mut stream, _)) = feed_listener.accept().await {
-                    tokio::spawn(async move {
-                        let mut buf = vec![0u8; 1 << 16];
-                        while matches!(stream.read(&mut buf).await, Ok(n) if n > 0) {}
-                    });
+                move || -> Result<()> {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?;
+                    runtime.block_on(async move {
+                        let link_listener = TcpListener::from_std(link_listener)?;
+                        let feed_listener = TcpListener::from_std(feed_listener)?;
+                        tokio::spawn(async move {
+                            use tokio::io::AsyncReadExt;
+                            while let Ok((mut stream, _)) = feed_listener.accept().await {
+                                tokio::spawn(async move {
+                                    let mut buf = vec![0u8; 1 << 16];
+                                    while matches!(stream.read(&mut buf).await, Ok(n) if n > 0) {}
+                                });
+                            }
+                        });
+                        link.serve(link_listener, "testnet".into(), 2, cancel).await;
+                        Ok(())
+                    })
                 }
             });
 
@@ -316,6 +332,7 @@ async fn a_private_wallet_order_is_taken_half_filled_and_its_reclaimed_remainder
 
             cancel.cancel();
             host_cancel.cancel();
+            let _ = host.join();
             let _ = tokio::time::timeout(Duration::from_secs(30), &mut solver).await;
             drop(binance);
             drop(user_temp);

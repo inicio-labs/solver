@@ -10,7 +10,7 @@ use super::error::{DbError, DbResult};
 use diesel::pg::PgConnection;
 use diesel::prelude::*;
 use miden_protocol::crypto::utils::{Deserializable, Serializable, SliceReader};
-use miden_protocol::note::Note;
+use miden_protocol::note::{Note, NoteId};
 
 use super::maker_db::{self, SettlementPhase};
 use super::postgres_models::{
@@ -196,6 +196,79 @@ pub fn mark_orders_onchain_nullified_tx(
         .set(orders::status.eq(OrderStatus::OnchainNullified.as_str()))
         .execute(conn)?,
     )
+}
+
+/// Of `rows` (key, serialized note, lineage), the private orders that are not
+/// maker orders, decoded: the ones only an explicit import puts in a client's
+/// store. A claimed lineage makes a maker order, whatever `orders.maker_id`
+/// says. A row whose note does not decode is skipped with a warning, so one
+/// bad row never holds up the rest.
+fn private_user_orders<K>(
+    conn: &mut PgConnection,
+    rows: Vec<(K, Vec<u8>, Option<Vec<u8>>)>,
+) -> DbResult<Vec<(K, Note)>> {
+    let lineages: Vec<&Vec<u8>> = rows.iter().filter_map(|row| row.2.as_ref()).collect();
+    let claimed: HashSet<Vec<u8>> = maker_lineages::table
+        .filter(maker_lineages::lineage_id.eq_any(lineages))
+        .select(maker_lineages::lineage_id)
+        .load::<Vec<u8>>(conn)?
+        .into_iter()
+        .collect();
+    let mut orders = Vec::new();
+    for (key, raw_data, lineage_id) in rows {
+        if lineage_id
+            .as_ref()
+            .is_some_and(|lineage| claimed.contains(lineage))
+        {
+            continue;
+        }
+        let note = match Note::read_from(&mut SliceReader::new(&raw_data)) {
+            Ok(note) => note,
+            Err(error) => {
+                tracing::warn!(%error, "an order row's note does not decode; skipped");
+                continue;
+            }
+        };
+        if note.metadata().note_type() == miden_protocol::note::NoteType::Private {
+            orders.push((key, note));
+        }
+    }
+    Ok(orders)
+}
+
+/// Retire the private, non-maker orders among `note_ids`, notes the
+/// executor's own store saw someone else spend: the leftovers our settlements
+/// created. Maker notes are the maker watcher's and public notes are
+/// ingest's, so both are left alone. Returns the book update and every ID that
+/// has an order row, so the caller knows which spends matched no row yet (a
+/// spend seen before our confirmation saved the leftover).
+pub fn retire_spent_private_orders_tx(
+    conn: &mut PgConnection,
+    note_ids: &[Vec<u8>],
+) -> DbResult<(BookUpdate, HashSet<Vec<u8>>)> {
+    /// Note ID, serialized note, lineage.
+    type Row = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
+    if note_ids.is_empty() {
+        return Ok((BookUpdate::default(), HashSet::new()));
+    }
+    let rows: Vec<Row> = orders::table
+        .filter(orders::note_id.eq_any(note_ids))
+        .select((orders::note_id, orders::raw_data, orders::lineage_id))
+        .load(conn)?;
+    let seen: HashSet<Vec<u8>> = rows.iter().map(|row| row.0.clone()).collect();
+    let (retire, removed): (Vec<Vec<u8>>, Vec<NoteId>) = private_user_orders(conn, rows)?
+        .into_iter()
+        .map(|(note_id, note)| (note_id, note.id()))
+        .unzip();
+    mark_orders_onchain_nullified_tx(conn, &retire)?;
+    Ok((
+        BookUpdate {
+            removed,
+            active: Vec::new(),
+            maker_updates: Vec::new(),
+        },
+        seen,
+    ))
 }
 
 /// Reserve all parents after proof, before submission. A missing or consumed

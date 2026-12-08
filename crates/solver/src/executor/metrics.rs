@@ -38,6 +38,14 @@ static IN_HAND_MS: AtomicU64 = AtomicU64::new(0);
 /// Reservations refused because an input's maker had stopped its lineage
 /// after the matcher chose it.
 static RESERVATION_STOPPED_INPUT: AtomicU64 = AtomicU64::new(0);
+/// Private orders retired because the executor's store saw someone else
+/// spend their note (our settlements' leftovers).
+static EXTERNAL_SPENDS: AtomicU64 = AtomicU64::new(0);
+/// Spends the executor's store saw someone else make that match no order row
+/// yet, retried on later syncs.
+static UNMATCHED_SPENDS: AtomicU64 = AtomicU64::new(0);
+/// Such spends given up: no order row after 30 minutes, or over the cap.
+static UNMATCHED_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Where a settlement failed before it was submitted.
 #[derive(
@@ -316,6 +324,28 @@ pub(crate) fn record_reservation_stopped_input() {
 
 pub(crate) fn reservation_stopped_inputs() -> u64 {
     RESERVATION_STOPPED_INPUT.load(Ordering::Relaxed)
+}
+
+/// Private orders retired after the executor's store saw someone else spend
+/// them, and how many such spends match no order row yet.
+pub(crate) fn record_external_spends(retired: usize, unmatched: usize) {
+    EXTERNAL_SPENDS.fetch_add(retired as u64, Ordering::Relaxed);
+    UNMATCHED_SPENDS.store(unmatched as u64, Ordering::Relaxed);
+}
+
+/// Spends that waited too long for their order row (or were over the cap)
+/// and were given up.
+pub(crate) fn count_unmatched_dropped(dropped: usize) {
+    UNMATCHED_DROPPED.fetch_add(dropped as u64, Ordering::Relaxed);
+}
+
+/// `(retired, waiting, given up)`.
+pub(crate) fn external_spends() -> (u64, u64, u64) {
+    (
+        EXTERNAL_SPENDS.load(Ordering::Relaxed),
+        UNMATCHED_SPENDS.load(Ordering::Relaxed),
+        UNMATCHED_DROPPED.load(Ordering::Relaxed),
+    )
 }
 
 pub(crate) fn settlements_confirmed() -> u64 {

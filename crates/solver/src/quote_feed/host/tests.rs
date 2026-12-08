@@ -208,14 +208,24 @@ async fn the_host_answers_only_from_a_synced_feed() {
     assert_eq!(status, 200, "{price}");
     assert_eq!(price["marketPrice"], "2");
     // 50 A for 100 B (the market's 2 B per A) fills against the book's
-    // 100 B offered for 50 A.
+    // 100 B offered for 50 A. Ready means synced, not that the order is in:
+    // the connection's snapshot can be taken before the round that applies
+    // the order, which then follows as a change. So ask until it is in.
     let swap = format!(
         "{base}/v2/swap-eta?offered_faucet={}&offered_amount=50&requested_faucet={}&requested_amount=100",
         a.to_hex(),
         b.to_hex()
     );
-    let (status, eta) = get(&swap).await;
-    assert_eq!(status, 200, "{eta}");
+    let mut eta = serde_json::Value::Null;
+    for _ in 0..500 {
+        let (status, body) = get(&swap).await;
+        assert_eq!(status, 200, "{body}");
+        eta = body;
+        if eta["fillStatus"] == "full" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_eq!(eta["fillStatus"], "full", "{eta}");
 
     let page = reqwest::get(format!("http://127.0.0.1:{metrics}/metrics"))

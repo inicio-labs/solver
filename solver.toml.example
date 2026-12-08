@@ -85,22 +85,9 @@ admin_port = 3001
 # under normal conditions.
 # readiness_freshness_secs = 60
 
-# ── Public price-query API (wallets fetch token prices) ──────────────────────
-# Read-only HTTP endpoint, runs on its own thread. GET /v1/price/{faucet_id} and
-# GET /v1/prices?ids=a,b → {faucet_id, ticker, vs_currency, price, precision,
-# decimals, as_of, stale, source}. A token is priced by its <ASSET><QUOTE>
-# Binance market (see [binance]); decimals + ticker are fetched on-chain.
-# price_query_port = 8080
-# price_query_bind = "127.0.0.1"     # "0.0.0.0" to expose publicly (front w/ a proxy)
-# price_query_max_batch = 50         # max ids per /v1/prices request (1..=400)
-# price_query_timeout_ms = 3000
-# price_query_workers = 2            # threads of the price API runtime: at most this many cores
-# price_query_max_connections = 1024 # open connections at once; more are closed at accept;
-#                                    # lowered at start to fit the open-file limit (minus 256)
-# price_query_header_timeout_ms = 75000 # headers must arrive within this, idle keep-alive included;
-#                                    # keep above a load balancer's idle timeout (ALB: 60 s)
-# swap_eta_wait_ms = 5000            # /v2/swap-eta waits up to this for makers when an at-market
-#                                    # order can't fill in full (its wait_ms default + max); 0 = off
+# ── Answer terms the quote feed sends to quote hosts ─────────────────────────
+# The public price API runs on the quote host (docs/quote-host.md, its limits in
+# quote-api.toml [api]); these settings shape its answers.
 # price_precision = "full"           # decimals of the PRICE number: "full" or 0..=18
 #                                    # (per-request override: ?precision=). NOT the token's decimals.
 # swap_offmarket_tolerance_bps = 50  # /v2/swap-eta: an order that fills if the mid

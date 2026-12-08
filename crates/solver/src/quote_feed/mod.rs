@@ -4,8 +4,8 @@
 //!
 //! - [`wire`]: the frames and their conversions, shared by both sides.
 //! - [`source`]: the solver's feed thread. It is the only reader of the
-//!   matcher's book batches, keeps the copy the in-process price API quotes
-//!   from, and writes frames to each configured quote host.
+//!   matcher's book batches, keeps a copy of the book, and writes frames to
+//!   each configured quote host.
 //! - [`copy`]: the receiving end's copy, built from frames.
 //! - [`host`]: the quote host itself (`quote-api` binary).
 //! - [`sync`]: the quote host's receiver: one session, a checked copy, and

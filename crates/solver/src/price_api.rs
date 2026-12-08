@@ -4,31 +4,27 @@
 //! wallet is about to sign (`/v2/swap-eta`, see [`crate::swap_eta`]).
 //! `/v1/swap-eta` keeps its original answers for wallets built against it.
 //!
-//! ISOLATION (P0): this is a public, unauthenticated surface, so it runs on its
-//! OWN OS thread + multi-thread runtime. It never touches the `!Send` miden
-//! `Client` or the matcher's single-threaded `LocalSet`, so wallet traffic
-//! cannot starve fund settlement. Protections: a runtime of
-//! `price_query_workers` threads (default 2, so at most two cores; the accept
-//! loop runs on them too), its own HTTP/1.1-only connection loop with a
-//! connection cap (kept under the process's open-file limit), a header
-//! timeout, a write-stall timeout and a 16 KiB per-connection buffer, request
-//! timeout, body cap, batch cap, and a cap on `/v2/swap-eta` requests waiting
-//! for liquidity. No handler blocks a worker: the only await is that wait.
-//! `/livez` and `/readyz` are for a load balancer's health checks.
+//! It runs on the quote host (`quote-api`, [`crate::quote_feed::host`]), not
+//! in the solver: its four inputs (prices, book levels, remembered prices,
+//! settlement times) and its context (tokens, pairs, answer terms) come from
+//! the solver's quote feed, and every handler answers `503 not_ready` unless
+//! that copy is checked and recent ([`Freshness`]).
 //!
-//! Prices come from the Binance snapshot ([`crate::price::PriceSnapshot`]): a
-//! token is worth the exact midpoint of its `<ASSET><QUOTE>` market, usable
-//! while younger than the quote TTL. The registered tokens, with their
-//! decimals and tickers, are read from the DB once at startup and kept in
-//! memory, so public traffic never touches PostgreSQL; a registration change
-//! shows after a restart. The book depth for swap quotes comes from the
-//! quote feed's thread ([`crate::quote_feed::source`]), which keeps a copy of
-//! the matcher's book from its batches of changed orders.
-//! That thread also remembers each pair's last makers' price, which
-//! `/v2/pair-price` uses for a few seconds while the book has nothing
-//! crossing inside the band (a maker re-quoting, or a matched order settling).
-//! `/v2/pairs` lists the configured clearing pairs and their tokens, built
-//! once at startup.
+//! It is a public, unauthenticated surface, so it runs on its OWN OS thread +
+//! multi-thread runtime. Protections: a runtime of `api.workers` threads
+//! (default 2; the accept loop runs on them too), its own HTTP/1.1-only
+//! connection loop with a connection cap (kept under the process's open-file
+//! limit), a header timeout, a write-stall timeout and a 16 KiB per-connection
+//! buffer, request timeout, body cap, batch cap, and a cap on `/v2/swap-eta`
+//! requests waiting for liquidity. No handler blocks a worker: the only await
+//! is that wait. `/livez` and `/readyz` are for a load balancer's health checks.
+//!
+//! Prices are the solver's Binance snapshot ([`crate::price::PriceSnapshot`]):
+//! a token is worth the exact midpoint of its `<ASSET><QUOTE>` market, usable
+//! while younger than the quote TTL. The book depth for swap quotes is the
+//! matcher's book, order by order, summed into levels; the remembered makers'
+//! prices, which `/v2/pair-price` uses for a few seconds while the book has
+//! nothing crossing inside the band, are worked out on the solver.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -74,27 +70,28 @@ use crate::swap_eta::{
 };
 use crate::types::TokenId;
 
-/// The price-query server's limits (`engine.price_query_*` on the solver,
-/// `[api]` on a quote host). What shapes the answers is [`AnswerTerms`].
+/// The price-query server's limits (`[api]` in `quote-api.toml`). What
+/// shapes the answers is [`AnswerTerms`].
 #[derive(Debug, Clone)]
 pub struct PriceApiConfig {
     pub listen: SocketAddr,
     pub max_batch: usize,
     pub timeout_ms: u64,
-    /// Worker threads of this API's runtime (`engine.price_query_workers`).
+    /// Worker threads of this API's runtime.
     pub workers: usize,
-    /// Open connections kept at once (`engine.price_query_max_connections`).
+    /// Open connections kept at once.
     pub max_connections: usize,
     /// Time a connection has to send a request's headers, idle kept-alive
-    /// time included (`engine.price_query_header_timeout_ms`).
+    /// time included.
     pub header_timeout_ms: u64,
     /// `/v2/swap-eta`: how long a request may wait for liquidity (its
     /// `wait_ms` default and maximum); `0` turns waiting off.
     pub swap_eta_wait_ms: u64,
 }
 
-/// The settings that shape answers (not the server's limits): the quote feed
-/// sends them, so a quote host answers with the solver's.
+/// The settings that shape answers (not the server's limits), from the
+/// solver's `[engine]`: the quote feed sends them, so a quote host answers
+/// with the solver's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnswerTerms {
     /// The valuation quote asset, as reported in responses (e.g. `"usdt"`).
@@ -177,7 +174,8 @@ impl QuoteContext {
 /// Whether the book and prices behind the answers can be trusted now.
 #[derive(Clone)]
 pub enum Freshness {
-    /// The solver's own copy, always current.
+    /// Always current (tests answering from the solver's own state).
+    #[cfg(test)]
     Always,
     /// A quote host's copy of the feed: only while it is checked and recent.
     Feed(Arc<crate::quote_feed::sync::FeedHealth>),
@@ -187,6 +185,7 @@ impl Freshness {
     /// Quotes may be answered.
     fn fresh(&self) -> bool {
         match self {
+            #[cfg(test)]
             Self::Always => true,
             Self::Feed(health) => health.fresh(),
         }
@@ -196,6 +195,7 @@ impl Freshness {
     /// `not_ready` by the handlers without taking the host out).
     fn ready(&self) -> bool {
         match self {
+            #[cfg(test)]
             Self::Always => true,
             Self::Feed(health) => health.ready(),
         }
@@ -239,8 +239,10 @@ pub struct QuoteInputs {
 }
 
 impl PriceApiState {
-    /// The solver's in-process API: its own tokens, markets and terms.
-    pub fn new(
+    /// Answers from the solver's own state (tests: the reference a quote
+    /// host's answers are compared with).
+    #[cfg(test)]
+    pub(crate) fn new(
         cfg: &PriceApiConfig,
         terms: &AnswerTerms,
         inputs: QuoteInputs,
@@ -743,8 +745,8 @@ fn markets_confirmed(state: &PriceApiState) -> bool {
 
 /// `GET /livez`: the API thread answers. It shares the public listener and
 /// its connection cap, so a full cap also silences it: a supervisor deciding
-/// whether to restart the solver should use the observability server's
-/// `/health` on loopback instead, which public traffic cannot reach.
+/// whether to restart the quote host should use its watchdog or the metrics
+/// port's `/livez` on loopback instead, which public traffic cannot reach.
 async fn get_livez() -> impl IntoResponse {
     no_store("ok")
 }
@@ -1338,23 +1340,9 @@ pub mod request_metrics {
     }
 }
 
-/// Spawn the price-query server on its OWN OS thread + multi-thread runtime.
-/// Returns the thread handle and a readiness oneshot (Ok once bound, Err on a
-/// bind/runtime failure) so startup can gate on it like the ingest thread.
-pub fn spawn_price_api_thread(
-    cfg: PriceApiConfig,
-    terms: &AnswerTerms,
-    inputs: QuoteInputs,
-    tokens: Vec<RegisteredTokenRow>,
-    markets: MarketPlan,
-    cancel: CancellationToken,
-) -> Result<(thread::JoinHandle<()>, oneshot::Receiver<Result<()>>)> {
-    let state = PriceApiState::new(&cfg, terms, inputs, tokens, &markets);
-    spawn_api_thread(cfg, state, cancel)
-}
-
 /// Serve `state` on `cfg`'s address from the API's own OS thread and
-/// runtime, as [`spawn_price_api_thread`] does (the quote host's entry).
+/// multi-thread runtime. Returns the thread handle and a readiness oneshot
+/// (Ok once bound, Err on a bind or runtime failure).
 pub fn spawn_api_thread(
     cfg: PriceApiConfig,
     state: PriceApiState,
@@ -1412,8 +1400,8 @@ pub fn spawn_api_thread(
                     header_timeout: Duration::from_millis(cfg.header_timeout_ms),
                     write_stall_timeout: WRITE_STALL_TIMEOUT,
                 };
-                // On a worker, so the accept loop counts against
-                // `price_query_workers` too: this thread only waits.
+                // On a worker, so the accept loop counts against `workers`
+                // too: this thread only waits.
                 let server = tokio::spawn(serve(listener, app, limits, cancel));
                 if let Err(error) = server.await {
                     tracing::error!(%error, "price-query API accept loop failed");
@@ -1426,7 +1414,7 @@ pub fn spawn_api_thread(
 
 /// Per-connection buffer for reading a request (hyper's floor is 8 KiB): our
 /// requests are a short GET line and a few headers, so this bounds what one
-/// connection can hold. `engine.price_query_max_batch` is capped so a full
+/// connection can hold. `[api] max_batch` is capped so a full
 /// `/v1/prices?ids=` request fits.
 const READ_BUFFER_BYTES: usize = 16 * 1024;
 /// How long shutdown waits for open connections to finish their requests.

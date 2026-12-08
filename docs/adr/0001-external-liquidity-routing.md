@@ -47,7 +47,7 @@ the one in-memory order book:
    prices, no `10^decimals` scaling: the solver is a matchmaker here, not a price
    authority over a rate the chain already binds.
 6. **Router = transport only**, on its own OS thread + multi-thread runtime (mirrors
-   `spawn_price_api_thread`); two `Send` channels to the matcher (`watch` quotes in,
+   the price API's thread, now `price_api::spawn_api_thread` on the quote host); two `Send` channels to the matcher (`watch` quotes in,
    `mpsc` handovers out via `try_send`).
 7. **Allow-list auth** via `SOLVER_ROUTER_TOKENS` (env), constant-time check at the
    websocket upgrade.

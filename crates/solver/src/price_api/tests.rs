@@ -63,6 +63,7 @@ fn cfg() -> PriceApiConfig {
     }
 }
 
+/// The solver's answer terms these tests run with.
 fn terms() -> AnswerTerms {
     AnswerTerms {
         vs_currency: "usdt".into(),
@@ -1460,10 +1461,10 @@ async fn live_server(wait_ms: u64, stats: SettlementStats) -> Live {
             fee_ppm: terms().clearing_fee_ppm,
         },
         Arc::new(std::sync::Mutex::new(feed)),
-        crate::quote_feed::source::Outputs {
+        Some(crate::quote_feed::source::Outputs {
             book: book_tx,
             remembered: remembered_tx,
-        },
+        }),
         watch::channel(0).0,
         tokio_util::sync::CancellationToken::new(),
     ));

@@ -3,7 +3,7 @@
 R2: a quote-side failure must not affect the solver at all. The solver's only exposure is its feed
 thread (`quote_feed::source`): the matcher notes changed orders and sends one batch per step (the
 same work whether sending is on or off), and the feed thread, on its own thread and runtime at a
-lower priority, keeps the in-process API's copy and writes to the quote hosts. The gate checks that
+lower priority, keeps its own copy of the book and writes to the quote hosts. The gate checks that
 no quote host behaviour changes what the solver can feel.
 
 ## What it measures
@@ -27,7 +27,7 @@ Per scenario:
 - whether a quote host that should work followed the feed, and how many connections the feed opened
   to it;
 - the matcher step's p50/p99/max;
-- how long a step takes to reach the in-process price API's copy (p50/p99/max; the change still on
+- how long a step takes to reach the feed thread's copy (p50/p99/max; the change still on
   its way at the end is waited for up to 5 s and counts at its age);
 - the largest backlog (order states sent and not yet in the copy);
 - the test process's CPU time (the feed thread, but also the load loop and the hostile peers; not the

@@ -13,7 +13,7 @@ listen = "0.0.0.0:7070"
 #                           # above stale_ms this long (at least stale_ms)
 # max_connections = 4       # feed connections open at once
 
-# The public API: the same limits as the solver's engine.price_query_*.
+# The public API's limits.
 [api]
 listen = "0.0.0.0:8080"
 # max_batch = 50

@@ -326,11 +326,13 @@ pub async fn spawn_ingest_tasks(
     last_sync_unix_seconds: Arc<AtomicU64>,
     solver_id: miden_protocol::account::AccountId,
     clearing_bootstrap: oneshot::Sender<matcher::ClearingBootstrap>,
+    door: Option<crate::wallet_order::door::Door>,
 ) -> Result<crate::start::ClientTasks> {
     // Subscribe to all registered token pairs (uses the ingest client).
     subscribe_all_pairs(&db_pool, &mut *adapter.lock().await).await?;
 
     ingest::SyncResult::recover_postgres(&mut *adapter.lock().await, &db_pool, solver_id).await?;
+    readmit_private_orders(&db_pool, &mut *adapter.lock().await).await?;
     let bootstrap = reconcile_clearing_book(&db_pool, &mut *adapter.lock().await).await?;
     clearing_bootstrap
         .send(bootstrap)
@@ -373,6 +375,7 @@ pub async fn spawn_ingest_tasks(
             cancel,
             last_sync_unix_seconds,
             solver_id,
+            door,
         )
         .await;
     });
@@ -385,6 +388,50 @@ pub async fn spawn_ingest_tasks(
 
 /// This is the clearer’s only database hydration. Fail closed if the chain
 /// cannot confirm whether persisted inputs have already been consumed.
+/// Puts back into ingest's store the private user orders it does not hold:
+/// after a lost or reset store, a private note's spends are reported only
+/// once it is imported again. Spent ones are retired by
+/// [`reconcile_clearing_book`]'s nullifier check right after.
+///
+/// On a normal restart this still finds the private remainders our
+/// settlements made since the last start: they live in the executor's store,
+/// not ingest's. They are added too (one batched lookup), and from then on
+/// both stores watch them; both retire paths are idempotent, and a note
+/// ingest holds is not looked up again on the next restart.
+async fn readmit_private_orders(pool: &db::DbPool, client: &mut dyn MidenClient) -> Result<()> {
+    let notes = pool
+        .read(db::postgres_db::open_private_user_notes_tx)
+        .await?;
+    if notes.is_empty() {
+        return Ok(());
+    }
+    let held: HashSet<_> = client
+        .stored_notes()
+        .await
+        .context("read ingest store")?
+        .iter()
+        .map(|note| note.id())
+        .collect();
+    let missing: Vec<_> = notes
+        .into_iter()
+        .filter(|note| !held.contains(&note.id()))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let admitted = client
+        .admit_committed(&missing, false)
+        .await
+        .context("re-add private orders to ingest store")?;
+    // Usually the remainders made since the last start, so not a warning;
+    // a count far above that means ingest's store was lost.
+    tracing::info!(
+        count = admitted.len(),
+        "added private orders missing from ingest's store"
+    );
+    Ok(())
+}
+
 async fn reconcile_clearing_book(
     pool: &db::DbPool,
     client: &mut dyn MidenClient,

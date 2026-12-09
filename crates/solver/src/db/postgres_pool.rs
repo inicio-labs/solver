@@ -399,6 +399,8 @@ fn run_write_transaction<T>(
     lock_key: i64,
     expected_pid: i32,
 ) -> Result<T, WriteFailure<T>> {
+    // Spend counts are kept per transaction and published only on commit.
+    crate::spend_watch::spends_dropped();
     let staged = AnsiTransactionManager::begin_transaction(conn)
         .map_err(DbError::from)
         .and_then(|()| {
@@ -408,7 +410,12 @@ fn run_write_transaction<T>(
         });
     let (error, committing) = match staged {
         Ok((value, xid)) => match AnsiTransactionManager::commit_transaction(conn) {
-            Ok(()) => return Ok(value),
+            Ok(()) => {
+                crate::spend_watch::spends_committed();
+                return Ok(value);
+            }
+            // A lost COMMIT reply that later proves committed is not
+            // counted: rare, and the counter only compares paths.
             Err(error) => (DbError::from(error), Some((value, xid))),
         },
         Err(error) => {
@@ -416,6 +423,7 @@ fn run_write_transaction<T>(
             (error, None)
         }
     };
+    crate::spend_watch::spends_dropped();
     match writer_health(conn, lock_key) {
         Ok(health) if health.backend_pid == expected_pid && health.owns_advisory_lock => {
             Err(WriteFailure::Failed(error))

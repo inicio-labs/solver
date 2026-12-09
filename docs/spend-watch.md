@@ -30,10 +30,14 @@ boot: every open order ───┘     (unbounded channel)        │
 - **One round** every `engine.spend_watch_interval_ms` (default 1 s): read the
   chain tip once; if there is a new block, ask the node (`SyncNullifiers`, by
   16-bit prefix) for spends of watched notes from the block after the last one
-  checked (10 blocks of overlap, in case the node answers from a replica a few
-  blocks behind), and of new notes from genesis, both up to that tip. Only an
-  exact nullifier match counts. A tip behind the last block checked skips the
-  round.
+  checked, and of up to 1,000 new notes from genesis, both up to that tip.
+  Only an exact nullifier match counts. A tip behind the last block checked
+  skips the round.
+- **Overlap.** The client's pager stops at the node's own tip without saying
+  so, so a replica behind the tip it reported would cut a scan short. Each
+  scan of watched notes re-reads 100 blocks before the last one checked, and
+  every 300th scan re-reads 1,000: a slow safety net for a replica further
+  behind or a wrong page.
 - **The write** goes through `write_book`, like every other spend path: the
   maker hears UNAVAILABLE for an order it saw live, and the order row becomes
   `onchain_nullified` only if it is active, stopped or waiting. An order in a
@@ -47,11 +51,17 @@ boot: every open order ───┘     (unbounded channel)        │
 ## Failures
 
 - **Node error:** counted (`solver_spend_watch_node_errors_total`) and logged
-  at `warn`; the next round repeats the same checks. Nothing is lost.
+  at `warn`; the next round repeats the same checks. Nothing is lost. The two
+  scans are committed on their own: new notes that keep failing (for example
+  a scan from genesis over too many pages) never stop the checks of watched
+  ones.
 - **Short database error:** the spends found are kept and written first next
   round, before any new check.
 - **Fatal database error, or the thread ends:** the solver stops, like for any
-  other writer.
+  other writer. If the cause is in the data (a write the database refuses for
+  one of these orders), every restart re-watches the order, finds the same
+  spend and stops again: a crash loop. The log names the error; fix the row
+  by hand.
 - **Stale:** `/readyz` returns 503 once the last finished round is older than
   `readiness_freshness_secs`.
 

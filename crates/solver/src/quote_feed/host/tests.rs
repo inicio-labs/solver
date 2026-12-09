@@ -35,6 +35,11 @@ fn the_example_parses_and_bad_settings_are_refused() {
     assert!(check(|c| c.feed.listen = "nowhere:x".into()).contains("feed.listen"));
     assert!(check(|c| c.metrics.listen = String::new()).contains("metrics.listen"));
     assert!(check(|c| c.feed.silence_ms = 2_000).contains("silence_ms"));
+    assert!(check(|c| c.orders.enabled = true).contains("node.endpoint"));
+    assert!(check(|c| c.orders.listen = "7072".into()).contains("orders.listen"));
+    assert!(check(|c| c.node.timeout_ms = 0).contains("node.timeout_ms"));
+    assert!(check(|c| c.node.timeout_ms = 2_001).contains("node.timeout_ms"));
+    assert!(check(|c| c.orders.max_connections = 0).contains("orders.max_connections"));
     let misspelled = EXAMPLE.replace("listen = \"0.0.0.0:7070\"", "listn = \"0.0.0.0:7070\"");
     assert!(toml::from_str::<HostConfig>(&misspelled).is_err());
 }

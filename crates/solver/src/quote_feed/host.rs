@@ -42,6 +42,27 @@ pub struct HostConfig {
     pub metrics: MetricsSettings,
     #[serde(default)]
     pub orders: OrdersSettings,
+    #[serde(default)]
+    pub node: NodeSettings,
+}
+
+/// `[node]`: the Miden node the order door asks "is this note in a block?".
+/// Needed when `[orders]` is on.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct NodeSettings {
+    /// The node's RPC URL; empty means none.
+    pub endpoint: String,
+    pub timeout_ms: u64,
+}
+
+impl Default for NodeSettings {
+    fn default() -> Self {
+        Self {
+            endpoint: String::new(),
+            timeout_ms: 2000,
+        }
+    }
 }
 
 /// `[orders]`: the order link listener (docs/wallet-orders.md). Off by
@@ -167,6 +188,15 @@ impl HostConfig {
             ("feed.silence_ms", self.feed.silence_ms, 2_001, 600_000),
             // Above the solver's one-second heartbeat, with room for lag.
             ("feed.stale_ms", self.feed.stale_ms, 1_500, 600_000),
+            // Each node call of the order door; two of them and the solver's
+            // five seconds fit the request's nine.
+            ("node.timeout_ms", self.node.timeout_ms, 100, 2_000),
+            (
+                "orders.max_connections",
+                self.orders.max_connections as u64,
+                1,
+                16,
+            ),
             // At least `feed.stale_ms`: checked below.
             (
                 "feed.ready_stale_ms",
@@ -180,6 +210,9 @@ impl HostConfig {
                     "{name} must be between {min} and {max}, got {value}"
                 ));
             }
+        }
+        if self.orders.enabled && self.node.endpoint.trim().is_empty() {
+            return Err(anyhow!("orders.enabled needs node.endpoint"));
         }
         if self.feed.ready_stale_ms < self.feed.stale_ms {
             return Err(anyhow!(
@@ -291,9 +324,11 @@ pub fn render_metrics(health: &FeedHealth, body: &mut String) {
          quote_api_refused_connections_total {refused}\n\
          quote_api_max_connections {cap}\n\
          quote_api_not_ready_total {}\n\
-         quote_process_start_time_seconds {:.3}",
+         quote_process_start_time_seconds {:.3}\n\
+         quote_order_link_linked {}",
         price_api::not_ready_count(),
-        process_start_time()
+        process_start_time(),
+        u8::from(crate::order_link::host::linked_now())
     );
     price_api::request_metrics::render("quote_api", body);
     if let Some(resident) = resident_bytes() {
@@ -340,8 +375,23 @@ pub async fn run_host(config: HostConfig, cancel: CancellationToken) -> Result<(
         .await
         .with_context(|| format!("bind metrics on {metrics_addr}"))?;
     let api_cfg = config.api()?;
+    let orders = if config.orders.enabled {
+        let endpoint = miden_client::rpc::Endpoint::try_from(config.node.endpoint.as_str())
+            .map_err(|error| anyhow!("node.endpoint: {error}"))?;
+        let node: Arc<dyn miden_client::rpc::NodeRpcClient> = Arc::new(
+            miden_client::rpc::GrpcClient::new(&endpoint, config.node.timeout_ms),
+        );
+        crate::order_link::route::orders_router(crate::order_link::route::OrdersDoor::new(
+            parts.orders.clone(),
+            node,
+            Duration::from_millis(config.node.timeout_ms),
+            parts.outputs.context.subscribe(),
+        ))
+    } else {
+        axum::Router::new()
+    };
     let (api_thread, api_ready) =
-        price_api::spawn_api_thread(api_cfg.clone(), parts.state.clone(), cancel.clone())?;
+        price_api::spawn_api_thread(api_cfg.clone(), parts.state.clone(), orders, cancel.clone())?;
     api_ready
         .await
         .map_err(|_| anyhow!("the API thread stopped before it was ready"))??;

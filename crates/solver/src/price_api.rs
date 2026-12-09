@@ -128,16 +128,44 @@ pub struct QuoteContext {
     /// Next-batch ETA (secs) = ceil((sync + trigger + proving + block)/1000).
     swap_eta_secs: u64,
     verdict_terms: VerdictTerms,
+    /// The clearing pairs as `(base, quote)`, for the wallet order door.
+    traded: HashSet<(AccountId, AccountId)>,
 }
 
 impl QuoteContext {
+    /// Whether the solver clears `pair` (either order), for the wallet order
+    /// door. False for every pair until the solver's context arrives.
+    pub fn trades(&self, pair: (AccountId, AccountId)) -> bool {
+        crate::wallet_order::pair_traded(pair, &self.traded)
+    }
+
+    /// Whether the solver's context has arrived (it always lists a pair).
+    pub fn is_known(&self) -> bool {
+        !self.traded.is_empty()
+    }
+
+    /// An otherwise empty context that clears `traded`.
+    #[cfg(test)]
+    pub(crate) fn trading(traded: HashSet<(AccountId, AccountId)>) -> Self {
+        Self {
+            traded,
+            ..Self::empty()
+        }
+    }
+
     pub fn new(terms: &AnswerTerms, tokens: Vec<RegisteredTokenRow>, markets: &MarketPlan) -> Self {
         let tokens = tokens
             .into_iter()
             .filter_map(|row| Some((row.token().ok()?, row)))
             .collect();
         let pairs = PairsResponse::new(markets, &tokens);
+        let traded = markets
+            .clearing_markets()
+            .iter()
+            .map(|market| (market.base, market.quote))
+            .collect();
         Self {
+            traded,
             tokens,
             pairs,
             vs_currency: terms.vs_currency.clone(),
@@ -170,6 +198,7 @@ impl QuoteContext {
                 fee_ppm: 0,
                 tolerance_bps: 0,
             },
+            traded: HashSet::new(),
         }
     }
 }
@@ -1252,7 +1281,10 @@ pub fn build_app(state: PriceApiState, cfg: &PriceApiConfig) -> Router {
 }
 
 /// Count the request by route and status, and time it.
-async fn count_request(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+pub(crate) async fn count_request(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
     let route = request
         .extensions()
         .get::<axum::extract::MatchedPath>()
@@ -1350,7 +1382,7 @@ pub fn spawn_price_api_thread(
     cancel: CancellationToken,
 ) -> Result<(thread::JoinHandle<()>, oneshot::Receiver<Result<()>>)> {
     let state = PriceApiState::new(&cfg, terms, inputs, tokens, &markets);
-    spawn_api_thread(cfg, state, cancel)
+    spawn_api_thread(cfg, state, Router::new(), cancel)
 }
 
 /// Serve `state` on `cfg`'s address from the API's own OS thread and
@@ -1358,6 +1390,7 @@ pub fn spawn_price_api_thread(
 pub fn spawn_api_thread(
     cfg: PriceApiConfig,
     state: PriceApiState,
+    extra: Router,
     cancel: CancellationToken,
 ) -> Result<(thread::JoinHandle<()>, oneshot::Receiver<Result<()>>)> {
     let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
@@ -1387,7 +1420,8 @@ pub fn spawn_api_thread(
                         API_PULSE.store(pulse_now(), Ordering::Relaxed);
                     }
                 });
-                let app = build_app(state, &cfg);
+                // `extra` keeps its own limits (the quote host's order door).
+                let app = build_app(state, &cfg).merge(extra);
 
                 let addr = cfg.listen;
                 let listener = match tokio::net::TcpListener::bind(addr).await {

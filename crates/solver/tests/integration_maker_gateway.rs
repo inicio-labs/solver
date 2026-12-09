@@ -688,6 +688,54 @@ async fn a_maker_order_goes_live_after_its_note_lands_and_trades() -> Result<()>
         .await
 }
 
+/// The maker reclaims its live order on chain. The spend watch sees the
+/// note's nullifier, the order leaves the book, and the maker hears
+/// UNAVAILABLE once.
+#[tokio::test]
+#[ignore = "requires SOLVER_TEST_DATABASE_URL"]
+async fn a_maker_reclaims_its_live_order_and_hears_unavailable() -> Result<()> {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(Scenario::run(
+            |_| {},
+            |s| {
+                Box::pin(async move {
+                    let (request, order) = s.maker_order()?;
+                    s.send(s.maker, request).await?;
+                    s.submit(&order).await?;
+                    s.rpc.prove_block();
+                    s.wait_for_live(&order, Duration::from_secs(120)).await?;
+
+                    // The maker takes its funds back.
+                    let reclaim = TransactionRequestBuilder::new()
+                        .build_pswap_cancel(order.clone(), s.maker)
+                        .map_err(|e| anyhow!("reclaim: {e}"))?;
+                    s.send(s.maker, reclaim).await?;
+                    s.rpc.prove_block();
+
+                    s.wait_for_status(&order, "onchain_nullified").await?;
+                    wait_for_event(&mut s.events, Duration::from_secs(60), |kind| {
+                        is_order_status(kind, &order, proto::OrderState::Unavailable)
+                    })
+                    .await
+                    .context("the maker never heard UNAVAILABLE")?;
+                    expect_no_event(&mut s.events, Duration::from_secs(2), |kind| {
+                        is_order_status(kind, &order, proto::OrderState::Unavailable)
+                    })
+                    .await
+                    .context("UNAVAILABLE was sent twice")?;
+                    // The spend watch saw it, whoever wrote it first.
+                    s.grew("solver_spend_watch_spends_found_total", "", |d| d >= 1.0)
+                        .await?;
+                    s.grew("solver_orders_spent_total", "", |d| d == 1.0)
+                        .await?;
+                    Ok(())
+                })
+            },
+        ))
+        .await
+}
+
 /// Live at accept, the common case: the maker's order is LIVE before its note
 /// is in any block, trades against a resting user order at once, and the
 /// settlement lands in the same block as the maker's transaction, so the

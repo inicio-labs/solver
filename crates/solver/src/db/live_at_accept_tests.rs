@@ -613,7 +613,11 @@ fn a_spend_seen_elsewhere_first_is_reported_once() -> Result<()> {
     set_status(conn, &order, "waiting")?;
     // Another path (a held release) retires it first.
     conn.transaction::<_, DbError, _>(|conn| {
-        postgres_db::mark_orders_onchain_nullified_tx(conn, &[id(&order)])
+        postgres_db::mark_orders_onchain_nullified_tx(
+            conn,
+            crate::spend_watch::SpendSource::Ingest,
+            &[id(&order)],
+        )
     })?;
     assert_eq!(status(conn, &order)?.as_deref(), Some("onchain_nullified"));
     let rejection = pending(conn, &order)?;

@@ -1,0 +1,66 @@
+# Spend watch
+
+One thread watches the notes of every open order and retires the order when
+its note is spent on chain: a maker or user reclaims it, or someone else fills
+it. Source: `crates/solver/src/spend_watch.rs`.
+
+## How it works
+
+```
+book writes (write_book) ─┐
+maker intake round ───────┼─► Watch{note, nullifier} ─► spend watch ◄─► node
+boot: every open order ───┘     (unbounded channel)        │
+                                                           ▼
+                                        write_book: mark spent + maker UNAVAILABLE
+                                                           │
+                                                           ▼
+                                                  matcher (order removed)
+```
+
+- **One door.** Every order the solver writes passes one of three places, and
+  each sends the order's note ID and nullifier to the watcher: `write_book`
+  (ingest, the maker watcher, the executor, wallet orders), the maker intake
+  round (orders that go live at accept), and boot (every open order: active,
+  stopped, waiting or in a settlement). Orders that are not live are watched
+  too: a stopped remainder can still be reclaimed.
+- **No database reads.** The watcher keeps the watched notes in memory. The
+  channel is unbounded: a writer sends while it holds the publication lock, so
+  a bounded channel would stop every book write behind a slow watcher.
+  `solver_spend_watch_inbox` shows its depth.
+- **One round** every `engine.spend_watch_interval_ms` (default 1 s): read the
+  chain tip once; if there is a new block, ask the node (`SyncNullifiers`, by
+  16-bit prefix) for spends of watched notes from the block after the last one
+  checked (10 blocks of overlap, in case the node answers from a replica a few
+  blocks behind), and of new notes from genesis, both up to that tip. Only an
+  exact nullifier match counts. A tip behind the last block checked skips the
+  round.
+- **The write** goes through `write_book`, like every other spend path: the
+  maker hears UNAVAILABLE for an order it saw live, and the order row becomes
+  `onchain_nullified` only if it is active, stopped or waiting. An order in a
+  settlement belongs to the executor, which confirms it by our transaction or
+  releases it after checking its note. Only rows this write changed leave the
+  matcher's book.
+- **No "unwatch".** A note stops being watched once its spend is seen: a
+  closed order is always a spent note (filled by us, or spent elsewhere). An
+  order that is never spent stays watched until it is.
+
+## Failures
+
+- **Node error:** counted (`solver_spend_watch_node_errors_total`) and logged
+  at `warn`; the next round repeats the same checks. Nothing is lost.
+- **Short database error:** the spends found are kept and written first next
+  round, before any new check.
+- **Fatal database error, or the thread ends:** the solver stops, like for any
+  other writer.
+- **Stale:** `/readyz` returns 503 once the last finished round is older than
+  `readiness_freshness_secs`.
+
+## Limits
+
+- A note created and spent in the same block leaves no nullifier the watcher
+  can find before it knows the note; the executor's own checks and the maker
+  watcher's cap still cover those.
+- Until the older checks are removed (ingest's same-sync filter and the startup
+  check stay), several paths may see the same spend. The first one to write
+  closes the row; the rest change nothing. `solver_orders_spent_total{source}`
+  shows which path wrote first.

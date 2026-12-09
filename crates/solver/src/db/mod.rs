@@ -13,6 +13,8 @@ pub mod postgres_schema;
 #[cfg(test)]
 pub mod postgres_test;
 #[cfg(test)]
+mod spend_watch_tests;
+#[cfg(test)]
 mod stp_tests;
 #[cfg(test)]
 mod wallet_order_tests;

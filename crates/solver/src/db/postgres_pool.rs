@@ -646,6 +646,7 @@ pub struct IntakeSession {
     /// Woken after a round that appended events: orders that went live at
     /// accept, or orders self-trade prevention cancelled.
     wake: crate::maker::EventWake,
+    spend_door: crate::spend_watch::Door,
     #[cfg(test)]
     drop_next_commit_reply: bool,
 }
@@ -700,6 +701,11 @@ impl IntakeSession {
 
     pub(crate) fn event_wake(&self) -> crate::maker::EventWake {
         self.wake.clone()
+    }
+
+    /// The spend watch's entry, for the orders a round puts live.
+    pub(crate) fn spend_door(&self) -> &crate::spend_watch::Door {
+        &self.spend_door
     }
 
     /// The owner-epoch guard, with the live-at-accept gate when that is on;
@@ -797,6 +803,8 @@ pub struct PgPool {
     /// traffic always leaves at least one read connection for the pipeline.
     public_slots: Arc<Semaphore>,
     telemetry: Arc<PoolTelemetry>,
+    /// Where every order a book write commits is sent to the spend watch.
+    spend_door: crate::spend_watch::Door,
 }
 
 impl PgPool {
@@ -867,6 +875,7 @@ impl PgPool {
             read_slots: Arc::new(Semaphore::new(read_pool_size as usize)),
             public_slots: Arc::new(Semaphore::new((read_pool_size as usize - 1).max(1))),
             telemetry: Arc::new(PoolTelemetry::default()),
+            spend_door: crate::spend_watch::Door::default(),
         })
     }
 
@@ -906,8 +915,15 @@ impl PgPool {
 
     /// The maker intake's own session (ADR 0003). It connects on first use,
     /// with the writer's URL and session settings but not its ownership lock.
+    /// The spend watch's entry: book writes and the intake send it every
+    /// order they commit, once the watcher has opened it.
+    pub(crate) fn spend_door(&self) -> &crate::spend_watch::Door {
+        &self.spend_door
+    }
+
     pub fn intake_session(&self) -> IntakeSession {
         IntakeSession {
+            spend_door: self.spend_door.clone(),
             url: self.writer_config.url.clone(),
             application_name: format!("{}/intake", self.writer_config.application_name),
             conn: None,
@@ -1177,13 +1193,17 @@ impl PgPool {
                 complete: false,
             };
             let result = async {
-                let (update, report) = pool
+                let (update, report, watches) = pool
                     .write(move |conn| {
                         let (update, report) = operation(conn)?;
+                        // Every order written, live or not: the spend watch
+                        // follows stopped and waiting orders too.
+                        let watches = crate::spend_watch::watches_of(&update.active);
                         let update = super::postgres_db::live_book_update_tx(conn, update)?;
-                        Ok((update, report))
+                        Ok((update, report, watches))
                     })
                     .await?;
+                pool.spend_door.send(watches);
                 if !update.is_empty() {
                     sender
                         .send(update)

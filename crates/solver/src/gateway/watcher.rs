@@ -778,7 +778,11 @@ impl<T: MakerTracker> Watcher<T> {
                         &capped,
                         maker_db::Close::NoteNotReceived,
                     )?;
-                    postgres_db::mark_orders_onchain_nullified_tx(conn, &spent_ids)?;
+                    postgres_db::mark_orders_onchain_nullified_tx(
+                        conn,
+                        crate::spend_watch::SpendSource::MakerWatcher,
+                        &spent_ids,
+                    )?;
                     let mut activated = maker_db::activate_tx(conn, &activations, now_unix())?;
                     let mut update = std::mem::take(&mut activated.update);
                     update.removed.extend(removed);

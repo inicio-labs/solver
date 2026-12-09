@@ -172,6 +172,9 @@ pub async fn run_intake(
                     }
                 }
                 let went_live = !active.is_empty();
+                session
+                    .spend_door()
+                    .send(crate::spend_watch::watches_of(&active));
                 if !maker_updates.is_empty() || went_live {
                     // The publication guard makes this the next committed
                     // matcher update after every earlier book transaction.

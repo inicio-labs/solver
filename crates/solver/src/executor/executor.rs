@@ -463,7 +463,11 @@ async fn release_held(
     let dropped = consumed.len();
     pool.write_book(book_tx, move |conn| {
         let consumed_bytes: Vec<_> = consumed.iter().map(|id| id.to_bytes().to_vec()).collect();
-        db::postgres_db::mark_orders_onchain_nullified_tx(conn, &consumed_bytes)?;
+        db::postgres_db::mark_orders_onchain_nullified_tx(
+            conn,
+            crate::spend_watch::SpendSource::Executor,
+            &consumed_bytes,
+        )?;
         // `write_book` keeps only the orders that are still live.
         Ok(BookUpdate {
             removed: consumed.into_iter().collect(),

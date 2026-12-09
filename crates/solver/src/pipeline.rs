@@ -437,13 +437,18 @@ async fn reconcile_clearing_book(
     client: &mut dyn MidenClient,
 ) -> Result<matcher::ClearingBootstrap> {
     // Cutoffs only rise, so reading them after the orders can only stop more.
-    let (mut orders, cutoffs) = pool
+    let (mut orders, cutoffs, open) = pool
         .read(|conn| {
             let orders = db::postgres_db::load_live_orders_tx(conn)?;
             let cutoffs = db::maker_db::load_cutoffs_tx(conn)?;
-            Ok((orders, cutoffs))
+            let open = db::postgres_db::open_order_notes_tx(conn)?;
+            Ok((orders, cutoffs, open))
         })
         .await?;
+    // Every open order, live or not, to the spend watch; only live ones go
+    // to the matcher.
+    pool.spend_door()
+        .send(crate::spend_watch::watches_of_notes(&open));
     let notes: Vec<_> = orders
         .iter()
         .map(|order| order.note.as_ref().clone())
@@ -455,7 +460,12 @@ async fn reconcile_clearing_book(
     if !consumed.is_empty() {
         let ids: Vec<_> = consumed.iter().map(|id| id.to_bytes().to_vec()).collect();
         pool.write(move |conn| {
-            db::postgres_db::mark_orders_onchain_nullified_tx(conn, &ids).map(|_| ())
+            db::postgres_db::mark_orders_onchain_nullified_tx(
+                conn,
+                crate::spend_watch::SpendSource::Startup,
+                &ids,
+            )
+            .map(|_| ())
         })
         .await?;
         orders.retain(|order| !consumed.contains(&order.id()));

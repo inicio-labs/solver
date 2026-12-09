@@ -263,6 +263,17 @@ async fn already_consumed_pswap_is_retired_not_settled() -> Result<()> {
                 }
             }
 
+            // 9b. The spend watch saw the spend too, whichever path wrote it
+            //     first (both run until the old checks are removed).
+            let watch_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while solver::spend_watch::spends_found() == 0
+                && std::time::Instant::now() < watch_deadline
+                && !solver_handle.is_finished()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            let watch_found = solver::spend_watch::spends_found();
+
             // 10. Verdict (no panicking asserts → cleanup always runs).
             let verdict: Result<()> = (|| {
                 if !tracked {
@@ -276,6 +287,9 @@ async fn already_consumed_pswap_is_retired_not_settled() -> Result<()> {
                         "order should be terminal `onchain_nullified` after external \
                          consumption, got {final_status:?}"
                     );
+                }
+                if watch_found == 0 {
+                    anyhow::bail!("the spend watch never saw the external spend");
                 }
                 let chain = rpc.mock_chain.read();
                 let solver_usdc = vault_balance(&chain, solver_id, usdc_id);

@@ -53,6 +53,14 @@ groups:
         labels: {severity: page}
         annotations:
           summary: "quote host {{ $labels.instance }}: refused a feed of another network or wire version"
+      - alert: QuoteHostOrderLinkDown
+        # Shown only while [orders] is on (docs/wallet-orders.md). The solver
+        # links to both slots; the idle one is stopped.
+        expr: max by (job) (quote_order_link_linked) == 0
+        for: 1m
+        labels: {severity: page}
+        annotations:
+          summary: "no quote host slot has the solver's order link; wallet orders answer 503"
       - alert: QuoteHostLagging
         expr: quote_feed_lag_seconds > 1
         for: 5m
@@ -101,3 +109,11 @@ groups:
         labels: {severity: page}
         annotations:
           summary: "solver {{ $labels.instance }}: the feed thread's copy is over 10,000 order states behind the matcher"
+      - alert: SolverUnmatchedSpendsDropped
+        # A spend the executor's store saw (someone else spent a note it
+        # holds) waited 30 minutes for its order row and was given up
+        # (docs/wallet-orders.md). Counted when given up, so one is enough.
+        expr: increase(solver_executor_unmatched_spends_dropped_total[1h]) > 0
+        labels: {severity: warn}
+        annotations:
+          summary: "solver {{ $labels.instance }}: a spend of a note in the executor's store was given up without its order row"

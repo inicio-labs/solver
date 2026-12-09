@@ -19,14 +19,6 @@ use super::proto::{self, link_frame::Kind};
 use super::{frame, HEARTBEAT, MAX_FRAME_BYTES, PROTOCOL, SILENCE};
 use crate::quote_feed::wire::{self, Decoder};
 
-/// Whether any order link is up in this process, for `/metrics`.
-static LINKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Whether an order link is up, for `quote_order_link_linked`.
-pub fn linked_now() -> bool {
-    LINKED.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 /// Requests waiting for an answer at once, over all wallets.
 const PENDING_MAX: usize = 256;
 /// Frames waiting to be written to the solver.
@@ -52,6 +44,8 @@ struct State {
     next_number: u64,
     /// Waiting requests by number, with the link they went out on.
     pending: HashMap<u64, (u64, oneshot::Sender<proto::NoteAnswer>)>,
+    /// This process serves the order link (`[orders]` on).
+    serving: bool,
 }
 
 struct Current {
@@ -75,6 +69,20 @@ impl OrderLink {
     /// Whether a solver is linked now.
     pub fn linked(&self) -> bool {
         self.state().current.is_some()
+    }
+
+    /// Mark this process as serving the order link. Called before the
+    /// metrics page starts, so the page shows the link from its first
+    /// answer: `deploy.sh` reads "does this slot take orders?" from it.
+    pub fn mark_serving(&self) {
+        self.state().serving = true;
+    }
+
+    /// `quote_order_link_linked`: `None` while no order link is served, so
+    /// the alert on it stays quiet with `[orders]` off.
+    pub fn linked_now(&self) -> Option<bool> {
+        let state = self.state();
+        state.serving.then_some(state.current.is_some())
     }
 
     /// The genesis commitment the linked solver reported.
@@ -139,6 +147,7 @@ impl OrderLink {
         max_connections: usize,
         cancel: CancellationToken,
     ) {
+        self.mark_serving();
         let slots = Arc::new(Semaphore::new(max_connections.max(1)));
         loop {
             let accepted = tokio::select! {
@@ -275,7 +284,6 @@ impl OrderLink {
             state.pending.retain(|_, (link, _)| *link != old.connection);
         }
         state.session = Some((hello.owner_epoch, hello.nonce));
-        LINKED.store(true, std::sync::atomic::Ordering::Relaxed);
         state.current = Some(Current {
             connection,
             outbox,
@@ -301,7 +309,6 @@ impl OrderLink {
             .is_some_and(|c| c.connection == connection)
         {
             state.current = None;
-            LINKED.store(false, std::sync::atomic::Ordering::Relaxed);
             state.pending.retain(|_, (link, _)| *link != connection);
         }
     }

@@ -115,11 +115,15 @@ Prerequisites, all before `[orders] enabled = true` anywhere:
 
 Then, in order:
 
-1. Each slot's TOML gets the `[orders]` and `[node]` blocks; they take
-   effect at the next `deploy.sh` of that slot (deploy both).
-2. The solver: `quote_feed.orders = true` and `orders_endpoints`, then a
-   restart (read at start). `quote_order_link_linked` goes to 1 on the
-   serving slot.
+1. The solver: `quote_feed.orders = true` and `orders_endpoints`, then a
+   restart (read at start). Until a slot serves the link it retries and logs
+   `order link down; reconnecting` once a minute; nothing else changes.
+2. Each slot's TOML gets the `[orders]` and `[node]` blocks; they take
+   effect at the next `deploy.sh` of that slot (deploy both). On a slot that
+   serves the link, `deploy.sh` moves traffic only once
+   `quote_order_link_linked` is 1, so this step comes after the solver's:
+   in the other order the deploy stops after 120 s, says why, and the old
+   slot keeps serving.
 3. `GET /v1/orders` through CloudFront answers `{"open": true}`.
 
 
@@ -138,7 +142,8 @@ Then, in order:
   up after 30 minutes without its order row). The request counters of
   `/v1/orders` by status are on the dashboard, not alerted.
 - Switch off: `[orders] enabled = false` on the quote host's slots (deploy
-  both), then `quote_feed.orders = false` on the solver. Orders already taken stay in the book and are
+  both), then `quote_feed.orders = false` on the solver (the reverse order
+  would leave the next `deploy.sh` waiting for a link that never comes). Orders already taken stay in the book and are
   watched. Never run a solver older than the change that stops routing private
   notes to outside DEXes once private orders exist.
 

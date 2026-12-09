@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::sync::{run_sync, FeedHealth, SyncConfig, SyncOutputs};
 use crate::matching::types::SwapBookSnapshot;
+use crate::order_link::host::OrderLink;
 use crate::price::PriceSnapshot;
 use crate::price_api::{self, Freshness, PriceApiConfig, PriceApiState, QuoteContext, QuoteInputs};
 use crate::swap_eta::{RememberedPrices, SettlementStats};
@@ -314,7 +315,7 @@ fn process_start_time() -> f64 {
 }
 
 /// Append the quote host's metrics page.
-pub fn render_metrics(health: &FeedHealth, body: &mut String) {
+pub fn render_metrics(health: &FeedHealth, orders: &OrderLink, body: &mut String) {
     health.render(body);
     let (open, refused, cap) = price_api::connection_counts();
     use std::fmt::Write;
@@ -324,12 +325,13 @@ pub fn render_metrics(health: &FeedHealth, body: &mut String) {
          quote_api_refused_connections_total {refused}\n\
          quote_api_max_connections {cap}\n\
          quote_api_not_ready_total {}\n\
-         quote_process_start_time_seconds {:.3}\n\
-         quote_order_link_linked {}",
+         quote_process_start_time_seconds {:.3}",
         price_api::not_ready_count(),
-        process_start_time(),
-        u8::from(crate::order_link::host::linked_now())
+        process_start_time()
     );
+    if let Some(linked) = orders.linked_now() {
+        let _ = writeln!(body, "quote_order_link_linked {}", u8::from(linked));
+    }
     price_api::request_metrics::render("quote_api", body);
     if let Some(resident) = resident_bytes() {
         let _ = writeln!(body, "quote_process_resident_bytes {resident}");
@@ -349,18 +351,20 @@ fn resident_bytes() -> Option<u64> {
     Some(kib * 1024)
 }
 
-async fn metrics(State(health): State<Arc<FeedHealth>>) -> impl axum::response::IntoResponse {
+async fn metrics(
+    State((health, orders)): State<(Arc<FeedHealth>, OrderLink)>,
+) -> impl axum::response::IntoResponse {
     let mut body = String::new();
-    render_metrics(&health, &mut body);
+    render_metrics(&health, &orders, &mut body);
     ([(CONTENT_TYPE, "text/plain; version=0.0.4")], body)
 }
 
 /// The private metrics page: `/metrics`, and `/livez` for a supervisor.
-fn metrics_app(health: Arc<FeedHealth>) -> Router {
+fn metrics_app(health: Arc<FeedHealth>, orders: OrderLink) -> Router {
     Router::new()
         .route("/metrics", get(metrics))
         .route("/livez", get(|| async { "ok" }))
-        .with_state(health)
+        .with_state((health, orders))
 }
 
 /// Run the quote host until `cancel` fires or a part of it stops.
@@ -375,6 +379,9 @@ pub async fn run_host(config: HostConfig, cancel: CancellationToken) -> Result<(
         .await
         .with_context(|| format!("bind metrics on {metrics_addr}"))?;
     let api_cfg = config.api()?;
+    if config.orders.enabled {
+        parts.orders.mark_serving();
+    }
     let orders = if config.orders.enabled {
         let endpoint = miden_client::rpc::Endpoint::try_from(config.node.endpoint.as_str())
             .map_err(|error| anyhow!("node.endpoint: {error}"))?;
@@ -398,7 +405,7 @@ pub async fn run_host(config: HostConfig, cancel: CancellationToken) -> Result<(
     tracing::info!(%feed, metrics = %metrics_addr, "quote host listening");
 
     let metrics_server = tokio::spawn({
-        let app = metrics_app(Arc::clone(&parts.health));
+        let app = metrics_app(Arc::clone(&parts.health), parts.orders.clone());
         let cancel = cancel.clone();
         async move {
             axum::serve(metrics_listener, app)

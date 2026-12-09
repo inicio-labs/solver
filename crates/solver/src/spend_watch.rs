@@ -199,7 +199,7 @@ impl Watcher {
         if let Some(checked_to) = self.checked_to.filter(|checked_to| tip > *checked_to) {
             if !self.watched.is_empty() {
                 let scans = self.watched_scans.wrapping_add(1);
-                let overlap = if scans % DEEP_EVERY_SCANS == 0 {
+                let overlap = if scans.is_multiple_of(DEEP_EVERY_SCANS) {
                     DEEP_OVERLAP_BLOCKS
                 } else {
                     OVERLAP_BLOCKS

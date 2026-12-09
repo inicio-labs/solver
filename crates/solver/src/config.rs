@@ -146,6 +146,13 @@ pub struct QuoteFeedConfig {
     /// refuses a feed for another network.
     #[serde(default)]
     pub network: String,
+    /// Kill switch for wallet orders (docs/wallet-orders.md): `true` opens
+    /// ingest's door and links to `orders_endpoints`. Needs `enabled`.
+    #[serde(default)]
+    pub orders: bool,
+    /// The quote hosts' order link listeners, `name:port`, one or two.
+    #[serde(default)]
+    pub orders_endpoints: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -634,6 +641,9 @@ fn check_binance(binance: &BinanceConfig) -> std::result::Result<(), ConfigError
 /// A feed that is on names one or two endpoints and its network.
 fn check_quote_feed(feed: &QuoteFeedConfig) -> std::result::Result<(), ConfigError> {
     if !feed.enabled {
+        if feed.orders {
+            return Err(ConfigError::QuoteFeed("orders needs enabled"));
+        }
         return Ok(());
     }
     if !(1..=2).contains(&feed.endpoints.len()) {
@@ -651,6 +661,30 @@ fn check_quote_feed(feed: &QuoteFeedConfig) -> std::result::Result<(), ConfigErr
     }
     if feed.network.trim().is_empty() {
         return Err(ConfigError::QuoteFeed("enabled needs a network name"));
+    }
+    if feed.orders {
+        if !(1..=2).contains(&feed.orders_endpoints.len()) {
+            return Err(ConfigError::QuoteFeed(
+                "orders needs one or two orders_endpoints",
+            ));
+        }
+        if feed.orders_endpoints.iter().any(|endpoint| {
+            endpoint
+                .rsplit_once(':')
+                .is_none_or(|(host, port)| host.is_empty() || port.parse::<u16>().is_err())
+        }) {
+            return Err(ConfigError::QuoteFeed(
+                "each orders endpoint must be name:port",
+            ));
+        }
+        // Two equal entries dial one host twice with the same hello: the
+        // two links keep replacing each other.
+        if feed.orders_endpoints.len() == 2 && feed.orders_endpoints[0] == feed.orders_endpoints[1]
+        {
+            return Err(ConfigError::QuoteFeed(
+                "the two orders endpoints must differ",
+            ));
+        }
     }
     Ok(())
 }
@@ -918,6 +952,42 @@ mod tests {
         let misspelled = EXAMPLE.replace("\n[quote_feed]\n", "\n[quote_feed]\nenable = true\n");
         let parsed: Result<SolverConfig, _> = toml::from_str(&misspelled);
         assert!(parsed.unwrap_err().to_string().contains("enable"));
+    }
+
+    #[test]
+    fn wallet_orders_need_the_feed_and_their_endpoints() {
+        let on = |c: &mut SolverConfig| {
+            c.quote_feed.enabled = true;
+            c.quote_feed.endpoints = vec!["quote-feed.internal:7070".into()];
+            c.quote_feed.network = "testnet".into();
+        };
+        let error = check(|c| c.quote_feed.orders = true);
+        assert!(error.contains("orders needs enabled"), "{error}");
+        let error = check(|c| {
+            on(c);
+            c.quote_feed.orders = true;
+        });
+        assert!(error.contains("orders_endpoints"), "{error}");
+        let error = check(|c| {
+            on(c);
+            c.quote_feed.orders = true;
+            c.quote_feed.orders_endpoints = vec!["no-port".into()];
+        });
+        assert!(error.contains("name:port"), "{error}");
+        let error = check(|c| {
+            on(c);
+            c.quote_feed.orders = true;
+            c.quote_feed.orders_endpoints = vec!["a:7072".into(), "a:7072".into()];
+        });
+        assert!(error.contains("orders endpoints must differ"), "{error}");
+        accepted(|c| {
+            on(c);
+            c.quote_feed.orders = true;
+            c.quote_feed.orders_endpoints = vec![
+                "quote-feed.internal:7072".into(),
+                "quote-feed.internal:7073".into(),
+            ];
+        });
     }
 
     #[test]

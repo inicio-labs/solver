@@ -19,7 +19,7 @@ boot: every open order ───┘     (unbounded channel)        │
 
 - **One door.** Every order the solver writes passes one of three places, and
   each sends the order's note ID and nullifier to the watcher: `write_book`
-  (ingest, the maker watcher, the executor, wallet orders), the maker intake
+  (ingest, the maker watcher's activations, the executor, wallet orders), the maker intake
   round (orders that go live at accept), and boot (every open order: active,
   stopped, waiting or in a settlement). Orders that are not live are watched
   too: a stopped remainder can still be reclaimed.
@@ -57,10 +57,14 @@ boot: every open order ───┘     (unbounded channel)        │
 
 ## Limits
 
-- A note created and spent in the same block leaves no nullifier the watcher
-  can find before it knows the note; the executor's own checks and the maker
-  watcher's cap still cover those.
-- Until the older checks are removed (ingest's same-sync filter and the startup
-  check stay), several paths may see the same spend. The first one to write
-  closes the row; the rest change nothing. `solver_orders_spent_total{source}`
-  shows which path wrote first.
+- A note created and spent in the same block is still found: a new note is
+  checked from genesis. Our own remainders are also checked once when their
+  settlement is confirmed, before they enter the book.
+- Other spend checks stay where they decide something the watcher cannot:
+  ingest drops a public order spent in the same sync that found it, the
+  startup check closes orders spent while the solver was down before the book
+  is loaded, and the executor checks inputs before confirming or releasing a
+  settlement. The first one to write closes the row; the rest change nothing.
+  `solver_orders_spent_total{source}` shows which path wrote first.
+- Pending maker notes (no order row yet) are the maker watcher's until they
+  land; from then on their spends are the watcher's.

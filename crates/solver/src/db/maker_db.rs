@@ -136,11 +136,9 @@ pub fn prelock_watcher_tx(
     activations: &[PendingSubmission],
     rejections: &[PendingSubmission],
     capped: &[PendingSubmission],
-    spent_ids: &[Vec<u8>],
 ) -> DbResult<()> {
     let submissions = || activations.iter().chain(rejections).chain(capped);
-    let mut note_ids = spent_ids.to_vec();
-    note_ids.extend(submissions().map(|s| s.note_id.clone()));
+    let mut note_ids: Vec<Vec<u8>> = submissions().map(|s| s.note_id.clone()).collect();
     note_ids.sort();
     note_ids.dedup();
     if !note_ids.is_empty() {
@@ -151,17 +149,7 @@ pub fn prelock_watcher_tx(
             .select(orders::note_id)
             .load::<Vec<u8>>(conn)?;
     }
-    let mut makers: Vec<_> = submissions().map(|s| s.maker_id).collect();
-    if !spent_ids.is_empty() {
-        makers.extend(
-            eligible_orders::table
-                .filter(eligible_orders::note_id.eq_any(spent_ids))
-                .filter(eligible_orders::status.eq_any(shown_live()))
-                .filter(eligible_orders::maker_id.is_not_null())
-                .select(eligible_orders::maker_id.assume_not_null())
-                .load::<MakerId>(conn)?,
-        );
-    }
+    let makers: Vec<_> = submissions().map(|s| s.maker_id).collect();
     lock_makers_ordered_tx(conn, &makers)
 }
 
@@ -1416,42 +1404,6 @@ pub fn report_spent_tx(conn: &mut PgConnection, note_ids: &[Vec<u8>]) -> DbResul
         gateway::append_event_tx(conn, maker_id, lineage_id.as_deref(), &body)?;
     }
     Ok(())
-}
-
-/// Maker orders that may still be spent elsewhere: Active or Stopped rows
-/// of a claimed lineage. Settling ones are resolved by the executor. A lineage
-/// that went live at accept (ADR 0008) is left out while pending, since the
-/// pending round decides its root by the row's status. Once it is rejected,
-/// its root is left out (its note may never have landed), but a remainder is
-/// watched: our committed settlement created that note, for example after
-/// the escape hatch closed a lineage whose root a settlement held.
-pub fn watched_maker_orders_tx(conn: &mut PgConnection) -> DbResult<Vec<Vec<u8>>> {
-    Ok(orders::table
-        .inner_join(
-            maker_lineages::table.on(maker_lineages::lineage_id.nullable().eq(orders::lineage_id)),
-        )
-        .filter(
-            orders::status.eq_any([OrderStatus::Active.as_str(), OrderStatus::Stopped.as_str()]),
-        )
-        .filter(
-            maker_lineages::accept_block
-                .is_null()
-                .or(maker_lineages::state.eq(LineageState::Activated.as_str()))
-                .or(orders::depth.gt(0_i64)),
-        )
-        .select(orders::note_id)
-        .load(conn)?)
-}
-
-/// The stored notes of `note_ids`.
-pub fn order_notes_tx(conn: &mut PgConnection, note_ids: &[Vec<u8>]) -> DbResult<Vec<Note>> {
-    orders::table
-        .filter(orders::note_id.eq_any(note_ids))
-        .select(OrderRow::as_select())
-        .load::<OrderRow>(conn)?
-        .iter()
-        .map(OrderRow::note)
-        .collect()
 }
 
 /// Where a settlement stands when it is reported to makers.

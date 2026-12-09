@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use super::door::{self, Door, DoorAnswer, DoorRequest, Retry};
 use crate::db::postgres_schema::sync_state;
 use crate::db::postgres_test::{order_of, Side, TestDb};
-use crate::ingest::{run_ingest, Admission, ChainResult, MidenClient, SyncResult};
+use crate::ingest::{run_ingest, ChainResult, MidenClient, NoteState, SyncResult};
 use crate::types::{BookUpdate, TokenId};
 
 fn solver() -> AccountId {
@@ -39,13 +39,10 @@ fn traded(note: &Note) -> HashSet<(TokenId, TokenId)> {
 /// A chain whose node answers each note as told (unspent by default).
 #[derive(Default)]
 struct FakeChain {
-    answers: HashMap<NoteId, Admission>,
-    /// Notes in a block the client has not synced yet: `Behind` when the
-    /// caller asks for synced blocks only, imported otherwise.
-    unsynced: HashSet<NoteId>,
-    /// How long each lookup and import takes.
+    answers: HashMap<NoteId, NoteState>,
+    /// How long each lookup takes.
     delay: Duration,
-    admitted: Arc<AtomicUsize>,
+    lookups: Arc<AtomicUsize>,
     syncs: Arc<AtomicUsize>,
     /// When each sync started.
     sync_times: Arc<std::sync::Mutex<Vec<tokio::time::Instant>>>,
@@ -89,23 +86,14 @@ impl MidenClient for FakeChain {
     async fn chain_tip(&mut self) -> ChainResult<BlockNumber> {
         Ok(BlockNumber::from(5))
     }
-    async fn admit_committed(
-        &mut self,
-        notes: &[Note],
-        only_synced: bool,
-    ) -> ChainResult<HashMap<NoteId, Admission>> {
-        self.admitted.fetch_add(1, Ordering::Relaxed);
+    async fn note_states(&mut self, notes: &[Note]) -> ChainResult<HashMap<NoteId, NoteState>> {
+        self.lookups.fetch_add(1, Ordering::Relaxed);
         tokio::time::sleep(self.delay).await;
         Ok(notes
             .iter()
             .map(|note| {
-                let answer = if only_synced && self.unsynced.contains(&note.id()) {
-                    Admission::Behind
-                } else {
-                    let answer = self.answers.get(&note.id()).copied();
-                    answer.unwrap_or(Admission::Unspent)
-                };
-                (note.id(), answer)
+                let answer = self.answers.get(&note.id()).copied();
+                (note.id(), answer.unwrap_or(NoteState::Unspent))
             })
             .collect())
     }
@@ -142,16 +130,7 @@ async fn handle(
     note_bytes: &[u8],
     traded: &HashSet<(TokenId, TokenId)>,
 ) -> DoorAnswer {
-    door::handle(
-        chain,
-        &db.pool,
-        book_tx,
-        solver(),
-        traded,
-        note_bytes,
-        Duration::from_secs(3),
-    )
-    .await
+    door::handle(chain, &db.pool, book_tx, solver(), traded, note_bytes).await
 }
 
 #[tokio::test]
@@ -176,26 +155,22 @@ async fn a_new_private_order_is_taken_once_without_moving_the_sync_cursor() {
     // Sent again: answered from its row, no node call, no second row.
     let answer = handle(&db, &mut chain, &book_tx, &note.to_bytes(), &pairs).await;
     assert_eq!(answer, DoorAnswer::Live(note.id()));
-    assert_eq!(chain.admitted.load(Ordering::Relaxed), 1);
+    assert_eq!(chain.lookups.load(Ordering::Relaxed), 1);
     assert!(book_rx.try_recv().is_err());
 }
 
 #[tokio::test]
 #[ignore = "requires SOLVER_TEST_DATABASE_URL"]
-async fn spent_unknown_and_behind_notes_are_not_stored() {
+async fn spent_and_unknown_notes_are_not_stored() {
     let db = TestDb::new().await.unwrap();
     let (book_tx, mut book_rx) = mpsc::channel(16);
     let spent = order_of(2, Side::Sell, 100, 50, NoteType::Private);
     let unknown = order_of(3, Side::Sell, 100, 50, NoteType::Private);
-    let behind = order_of(4, Side::Sell, 100, 50, NoteType::Public);
     let mut chain = FakeChain {
         answers: HashMap::from([
-            (spent.id(), Admission::Spent),
-            (unknown.id(), Admission::NotInBlock),
+            (spent.id(), NoteState::Spent),
+            (unknown.id(), NoteState::NotInBlock),
         ]),
-        // The door asks for synced blocks only: a note above ingest's sync
-        // waits for that sync instead of subscribing ingest to its tag.
-        unsynced: HashSet::from([behind.id()]),
         ..FakeChain::default()
     };
     let pairs = traded(&spent);
@@ -210,10 +185,6 @@ async fn spent_unknown_and_behind_notes_are_not_stored() {
             ..
         }
     ));
-    let answer = handle(&db, &mut chain, &book_tx, &behind.to_bytes(), &pairs).await;
-    assert!(
-        matches!(answer, DoorAnswer::Retry { reason: Retry::Behind, after } if after >= Duration::from_secs(1))
-    );
     assert!(book_rx.try_recv().is_err(), "nothing entered the book");
 }
 
@@ -235,7 +206,7 @@ async fn junk_and_untraded_pairs_never_reach_the_node() {
             ..
         }
     ));
-    assert_eq!(chain.admitted.load(Ordering::Relaxed), 0);
+    assert_eq!(chain.lookups.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]

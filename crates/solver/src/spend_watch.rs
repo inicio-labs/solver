@@ -400,8 +400,6 @@ pub enum SpendSource {
     Watcher,
     /// Ingest's chain sync.
     Ingest,
-    /// The maker gateway's note watcher.
-    MakerWatcher,
     /// The executor: its own sync, or its checks while confirming or
     /// releasing a settlement.
     Executor,
@@ -410,10 +408,9 @@ pub enum SpendSource {
 }
 
 impl SpendSource {
-    const ALL: [SpendSource; 5] = [
+    const ALL: [SpendSource; 4] = [
         SpendSource::Watcher,
         SpendSource::Ingest,
-        SpendSource::MakerWatcher,
         SpendSource::Executor,
         SpendSource::Startup,
     ];
@@ -422,14 +419,13 @@ impl SpendSource {
         match self {
             SpendSource::Watcher => "watcher",
             SpendSource::Ingest => "ingest",
-            SpendSource::MakerWatcher => "maker_watcher",
             SpendSource::Executor => "executor",
             SpendSource::Startup => "startup",
         }
     }
 }
 
-static ORDERS_SPENT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static ORDERS_SPENT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Counts `rows` orders `source` changed to spent. Called inside the write's
 /// transaction: a write that rolls back and is retried counts again, which

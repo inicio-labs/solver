@@ -21,7 +21,7 @@
 //!
 //! [`PgPool::write_book_with`]: crate::db::postgres_pool::PgPool::write_book_with
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -39,11 +39,20 @@ use crate::db::{self, DbPool};
 use crate::types::{now_unix, BookOrder, BookUpdate};
 
 /// Blocks the scan of watched notes re-reads before the last block checked.
-/// A node behind a load balancer can answer a sync from a replica a few
-/// blocks behind the tip it reported; the replica stops at its own tip
-/// without saying so. Re-reading a few blocks costs a handful of index
-/// probes and finds nothing new when nothing was missed.
-const OVERLAP_BLOCKS: u32 = 10;
+/// A node behind a load balancer can answer a sync from a replica behind the
+/// tip it reported; the client's pager stops at the replica's own tip without
+/// saying so. Re-reading costs a few index probes per watched prefix and
+/// finds nothing new when nothing was missed.
+const OVERLAP_BLOCKS: u32 = 100;
+/// Every `DEEP_EVERY_SCANS` scans of watched notes, the overlap is
+/// `DEEP_OVERLAP_BLOCKS` instead: a slow safety net for a replica further
+/// behind, or a page the node got wrong.
+const DEEP_OVERLAP_BLOCKS: u32 = 1_000;
+const DEEP_EVERY_SCANS: u32 = 300;
+/// New notes one round checks from genesis, at most. Bounds one scan's pages
+/// (the client gives up after 1,000 pages per prefix chunk) when boot or a
+/// burst sends many at once; the rest wait for the next rounds.
+const FRESH_PER_ROUND: usize = 1_000;
 
 /// Notes to watch: each order's note ID and nullifier, computed from the same
 /// note bytes as the order ID.
@@ -141,6 +150,8 @@ pub(crate) struct Watcher {
     fresh: HashMap<Nullifier, NoteId>,
     /// The last block every note in `watched` was checked to.
     checked_to: Option<BlockNumber>,
+    /// Scans of watched notes so far, for the deep overlap.
+    watched_scans: u32,
 }
 
 /// What one round of checks found.
@@ -150,6 +161,9 @@ pub(crate) struct Round {
     pub tip: Option<BlockNumber>,
     /// Watched notes found spent, in no particular order.
     pub spent: Vec<NoteId>,
+    /// The scan of new notes failed; they wait for the next round. The scan
+    /// of watched notes still counts.
+    pub fresh_failed: Option<String>,
 }
 
 impl Watcher {
@@ -167,10 +181,13 @@ impl Watcher {
     }
 
     /// One round: read the tip once, then check watched notes from the last
-    /// block checked and new notes from genesis, both up to that tip. A node
-    /// error leaves everything as it was, so the next round repeats the
-    /// checks. A tip below the last block checked (a node behind) skips the
-    /// round: checking up to it could not move the cursor forward.
+    /// block checked (less the overlap), then up to [`FRESH_PER_ROUND`] new
+    /// notes from genesis, both up to that tip. Each scan is committed on its
+    /// own: a failing scan of new notes never stops the checks of watched
+    /// ones. A failure of the tip read or of the watched scan leaves
+    /// everything as it was, so the next round repeats the checks. A tip below
+    /// the last block checked (a node behind) skips the round: checking up to
+    /// it could not move the cursor forward.
     pub(crate) async fn check(&mut self, chain: &dyn SpendChain) -> Result<Round, RpcError> {
         let tip = chain.tip().await?;
         if let Some(checked_to) = self.checked_to {
@@ -179,35 +196,64 @@ impl Watcher {
             }
         }
         let mut spent = Vec::new();
-        if let Some(checked_to) = self.checked_to {
-            if !self.watched.is_empty() && tip > checked_to {
+        if let Some(checked_to) = self.checked_to.filter(|checked_to| tip > *checked_to) {
+            if !self.watched.is_empty() {
+                let scans = self.watched_scans.wrapping_add(1);
+                let overlap = if scans % DEEP_EVERY_SCANS == 0 {
+                    DEEP_OVERLAP_BLOCKS
+                } else {
+                    OVERLAP_BLOCKS
+                };
                 let from = BlockNumber::from(
                     checked_to
                         .as_u32()
                         .saturating_add(1)
-                        .saturating_sub(OVERLAP_BLOCKS)
+                        .saturating_sub(overlap)
                         .max(BlockNumber::GENESIS.as_u32()),
                 );
                 let found = chain.spends(&prefixes(&self.watched), from, tip).await?;
-                spent.extend(matching(&found, &self.watched));
+                self.watched_scans = scans;
+                for nullifier in matching(&found, &self.watched) {
+                    spent.extend(self.watched.remove(&nullifier));
+                }
+            }
+            self.checked_to = Some(tip);
+        }
+        let mut fresh_failed = None;
+        if !self.fresh.is_empty() {
+            let batch: HashMap<Nullifier, NoteId> = {
+                let keys: Vec<Nullifier> =
+                    self.fresh.keys().take(FRESH_PER_ROUND).copied().collect();
+                keys.into_iter()
+                    .filter_map(|key| self.fresh.remove_entry(&key))
+                    .collect()
+            };
+            match chain
+                .spends(&prefixes(&batch), BlockNumber::GENESIS, tip)
+                .await
+            {
+                Ok(found) => {
+                    let hits: HashSet<Nullifier> = matching(&found, &batch).into_iter().collect();
+                    for (nullifier, note_id) in batch {
+                        if hits.contains(&nullifier) {
+                            spent.push(note_id);
+                        } else {
+                            self.watched.insert(nullifier, note_id);
+                        }
+                    }
+                    // The batch is now checked to the tip, like the rest.
+                    self.checked_to = Some(self.checked_to.map_or(tip, |checked| checked.max(tip)));
+                }
+                Err(error) => {
+                    self.fresh.extend(batch);
+                    fresh_failed = Some(error.to_string());
+                }
             }
         }
-        if !self.fresh.is_empty() {
-            let found = chain
-                .spends(&prefixes(&self.fresh), BlockNumber::GENESIS, tip)
-                .await?;
-            spent.extend(matching(&found, &self.fresh));
-        }
-        // Both checks answered: commit the round.
-        self.watched.extend(self.fresh.drain());
-        let spent_ids: Vec<NoteId> = spent
-            .into_iter()
-            .filter_map(|nullifier| self.watched.remove(&nullifier))
-            .collect();
-        self.checked_to = Some(self.checked_to.map_or(tip, |checked| checked.max(tip)));
         Ok(Round {
             tip: Some(tip),
-            spent: spent_ids,
+            spent,
+            fresh_failed,
         })
     }
 }
@@ -258,6 +304,10 @@ pub(crate) async fn run(
         if unwritten.is_empty() {
             match watcher.check(chain.as_ref()).await {
                 Ok(round) => {
+                    if let Some(error) = &round.fresh_failed {
+                        NODE_ERRORS.fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(%error, "spend watch: check of new notes failed; retrying next round");
+                    }
                     if let Some(tip) = round.tip {
                         CHECKED_TO.store(u64::from(tip.as_u32()), Ordering::Relaxed);
                     }
@@ -432,8 +482,35 @@ static ORDERS_SPENT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// is rare (a lost connection) and only inflates that source.
 pub(crate) fn count_spent(source: SpendSource, rows: usize) {
     if rows > 0 {
-        ORDERS_SPENT[source as usize].fetch_add(rows as u64, Ordering::Relaxed);
+        UNCOMMITTED_SPENT.with(|pending| {
+            let mut counts = pending.get();
+            counts[source as usize] += rows as u64;
+            pending.set(counts);
+        });
     }
+}
+
+thread_local! {
+    /// Spends written by the transaction running on this thread, counted
+    /// only once it commits: a write that rolls back changed nothing.
+    static UNCOMMITTED_SPENT: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
+}
+
+/// The database writer calls this when a transaction commits: its spends
+/// join `solver_orders_spent_total`.
+pub(crate) fn spends_committed() {
+    let counts = UNCOMMITTED_SPENT.with(|pending| pending.replace([0; 4]));
+    for (total, count) in ORDERS_SPENT.iter().zip(counts) {
+        if count > 0 {
+            total.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The database writer calls this when a transaction starts or does not
+/// commit: its spends are dropped.
+pub(crate) fn spends_dropped() {
+    UNCOMMITTED_SPENT.with(|pending| pending.set([0; 4]));
 }
 
 #[cfg(test)]
@@ -448,6 +525,7 @@ mod tests {
         spends: Mutex<Vec<(Nullifier, u32)>>,
         queries: Mutex<Vec<(Vec<u16>, u32, u32)>>,
         fail: Mutex<bool>,
+        fail_from_genesis: Mutex<bool>,
     }
 
     impl Chain {
@@ -480,6 +558,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((prefixes.to_vec(), from.as_u32(), to.as_u32()));
+            if from == BlockNumber::GENESIS && *self.fail_from_genesis.lock().unwrap() {
+                return Err(RpcError::ExpectedDataMissing("scripted".into()));
+            }
             Ok(self
                 .spends
                 .lock()
@@ -526,33 +607,33 @@ mod tests {
         let mut watcher = Watcher::default();
         let (a_id, a) = watch(1);
         watcher.add(vec![(a_id, a)]);
-        chain.at(50);
+        chain.at(500);
         let round = watcher.check(&chain).await.unwrap();
         assert_eq!(
             round,
             Round {
-                tip: Some(BlockNumber::from(50)),
-                spent: vec![]
+                tip: Some(BlockNumber::from(500)),
+                ..Round::default()
             }
         );
-        assert_eq!(chain.queries(), vec![(vec![a.prefix()], 0, 50)]);
+        assert_eq!(chain.queries(), vec![(vec![a.prefix()], 0, 500)]);
 
-        // A new block: the old note from the block after 50 (less the
+        // A new block: the old note from the block after 500 (less the
         // overlap), a new one from genesis.
         let (b_id, b) = watch(2);
         watcher.add(vec![(b_id, b)]);
-        chain.at(53);
+        chain.at(503);
         chain.spend(b, 20);
         let round = watcher.check(&chain).await.unwrap();
         assert_eq!(round.spent, vec![b_id]);
         assert_eq!(
             chain.queries(),
-            vec![(vec![a.prefix()], 41, 53), (vec![b.prefix()], 0, 53)]
+            vec![(vec![a.prefix()], 401, 503), (vec![b.prefix()], 0, 503)]
         );
         assert_eq!(watcher.watched(), 1);
 
-        chain.at(54);
-        chain.spend(a, 54);
+        chain.at(504);
+        chain.spend(a, 504);
         let round = watcher.check(&chain).await.unwrap();
         assert_eq!(round.spent, vec![a_id]);
         assert_eq!(watcher.watched(), 0, "a spent note is no longer watched");
@@ -596,21 +677,21 @@ mod tests {
         let mut watcher = Watcher::default();
         let (a_id, a) = watch(1);
         watcher.add(vec![(a_id, a)]);
-        chain.at(30);
+        chain.at(300);
         watcher.check(&chain).await.unwrap();
         chain.queries();
         let (b_id, b) = watch(2);
         watcher.add(vec![(b_id, b)]);
-        chain.at(25);
+        chain.at(250);
         assert_eq!(watcher.check(&chain).await.unwrap(), Round::default());
         assert!(chain.queries().is_empty());
         // Back at the tip: both checked, the cursor never went back.
-        chain.at(31);
-        chain.spend(a, 31);
+        chain.at(301);
+        chain.spend(a, 301);
         assert_eq!(watcher.check(&chain).await.unwrap().spent, vec![a_id]);
         assert_eq!(
             chain.queries(),
-            vec![(vec![a.prefix()], 21, 31), (vec![b.prefix()], 0, 31)]
+            vec![(vec![a.prefix()], 201, 301), (vec![b.prefix()], 0, 301)]
         );
     }
 
@@ -643,6 +724,87 @@ mod tests {
         chain.spend(other, 4);
         assert!(watcher.check(&chain).await.unwrap().spent.is_empty());
         assert_eq!(watcher.watched(), 1);
+    }
+
+    #[tokio::test]
+    async fn failing_new_notes_never_stop_the_checks_of_watched_ones() {
+        let chain = Chain::default();
+        let mut watcher = Watcher::default();
+        let (a_id, a) = watch(1);
+        watcher.add(vec![(a_id, a)]);
+        chain.at(500);
+        watcher.check(&chain).await.unwrap();
+        // A new note whose scan from genesis keeps failing, and a watched
+        // note spent meanwhile.
+        let (b_id, b) = watch(2);
+        watcher.add(vec![(b_id, b)]);
+        *chain.fail_from_genesis.lock().unwrap() = true;
+        chain.at(502);
+        chain.spend(a, 502);
+        let round = watcher.check(&chain).await.unwrap();
+        assert_eq!(round.spent, vec![a_id]);
+        assert!(round.fresh_failed.is_some());
+        assert_eq!(watcher.watched(), 1, "the new note still waits");
+        // The watched scan moved on: the next one starts after 502.
+        chain.queries();
+        chain.at(503);
+        assert!(watcher.check(&chain).await.unwrap().fresh_failed.is_some());
+        // Healthy again: the new note is checked from genesis.
+        *chain.fail_from_genesis.lock().unwrap() = false;
+        chain.spend(b, 5);
+        chain.at(504);
+        assert_eq!(watcher.check(&chain).await.unwrap().spent, vec![b_id]);
+        assert_eq!(watcher.watched(), 0);
+    }
+
+    #[tokio::test]
+    async fn one_round_checks_at_most_a_batch_of_new_notes() {
+        let chain = Chain::default();
+        let mut watcher = Watcher::default();
+        let notes: Vec<_> = (1..=FRESH_PER_ROUND as u64 + 5).map(watch).collect();
+        watcher.add(notes.clone());
+        chain.at(20);
+        watcher.check(&chain).await.unwrap();
+        assert_eq!(watcher.fresh.len(), 5, "the rest wait");
+        assert_eq!(watcher.watched.len(), FRESH_PER_ROUND);
+        // Same tip, new notes left: they are checked without a new block.
+        watcher.check(&chain).await.unwrap();
+        assert!(watcher.fresh.is_empty());
+        assert_eq!(watcher.watched(), notes.len());
+    }
+
+    #[tokio::test]
+    async fn every_few_hundred_scans_the_overlap_is_deep() {
+        let chain = Chain::default();
+        let mut watcher = Watcher::default();
+        let (a_id, a) = watch(1);
+        watcher.add(vec![(a_id, a)]);
+        chain.at(5_000);
+        watcher.check(&chain).await.unwrap();
+        let mut froms = Vec::new();
+        for tip in 5_001..=5_000 + DEEP_EVERY_SCANS {
+            chain.queries();
+            chain.at(tip);
+            watcher.check(&chain).await.unwrap();
+            froms.push(chain.queries()[0].1);
+        }
+        assert_eq!(froms[0], 5_001 - OVERLAP_BLOCKS);
+        assert_eq!(
+            *froms.last().unwrap(),
+            5_000 + DEEP_EVERY_SCANS - DEEP_OVERLAP_BLOCKS,
+            "the {DEEP_EVERY_SCANS}th scan re-reads further back"
+        );
+    }
+
+    #[test]
+    fn only_committed_spends_are_counted() {
+        let before = orders_spent(SpendSource::Startup);
+        count_spent(SpendSource::Startup, 3);
+        spends_dropped();
+        assert_eq!(orders_spent(SpendSource::Startup), before);
+        count_spent(SpendSource::Startup, 2);
+        spends_committed();
+        assert_eq!(orders_spent(SpendSource::Startup), before + 2);
     }
 
     #[test]

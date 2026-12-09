@@ -1,5 +1,6 @@
 //! The wallet order door on the solver side: what ingest does with one
-//! wallet order between two syncs.
+//! wallet order, served between two of its syncs with its client. A node
+//! lookup and a save; the spend watch follows the order from there.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -65,7 +66,7 @@ pub struct Door {
 /// Requests handled between two syncs at most: the sync deadline always wins.
 pub const MAX_PER_GAP: usize = 8;
 
-/// Handle one wallet order on ingest's thread.
+/// Handle one wallet order, on ingest's thread with ingest's client.
 pub async fn handle(
     client: &mut dyn MidenClient,
     pool: &DbPool,

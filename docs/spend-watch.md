@@ -57,11 +57,17 @@ boot: every open order ───┘     (unbounded channel)        │
   ones.
 - **Short database error:** the spends found are kept and written first next
   round, before any new check.
+- **The database refuses the write** (a constraint, a trigger, a missing
+  grant, a lock or statement timeout): retried every round with the same
+  spends, and no new check runs until it goes through. The solver stays up,
+  `/readyz` turns 503 once the last round is older than
+  `readiness_freshness_secs`, and the log names the error.
 - **Fatal database error, or the thread ends:** the solver stops, like for any
-  other writer. If the cause is in the data (a write the database refuses for
-  one of these orders), every restart re-watches the order, finds the same
-  spend and stops again: a crash loop. The log names the error; fix the row
-  by hand.
+  other writer. If the cause comes back with the same spends, every restart
+  re-watches them, finds them spent and stops again: a crash loop. That needs
+  a stored row the write cannot read (a maker order whose depth does not fit
+  a `u32`), a panic in the write, or a write slower than the 30-second write
+  deadline every time. The log names the error; fix the row by hand.
 - **Stale:** `/readyz` returns 503 once the last finished round is older than
   `readiness_freshness_secs`.
 

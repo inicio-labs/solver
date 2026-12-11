@@ -254,6 +254,9 @@ fn print_event(cfg: &Config, event: &pb::MakerEvent) {
         Some(pb::event_body::Kind::SettlementPending(p)) => {
             format!("SettlementPending tx={} {}", hex::encode(&p.tx_id), describe_fill(cfg, p.fill.as_ref()))
         }
+        Some(pb::event_body::Kind::SettlementSubmitted(s)) => {
+            format!("SettlementSubmitted tx={} note={}", hex::encode(&s.tx_id), hex::encode(&s.note_id))
+        }
         Some(pb::event_body::Kind::SettlementResolved(r)) => {
             let status = r.result.as_ref()
                 .and_then(|x| pb::ResultingStatus::try_from(x.status).ok())

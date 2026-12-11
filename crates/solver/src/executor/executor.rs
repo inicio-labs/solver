@@ -93,13 +93,16 @@ enum BatchSubmission {
     Uncertain(PendingSettlement),
     /// A submitted transaction failed and its parents were already released.
     Released,
-    /// Nothing was reserved and the cause was transient (a parent consumed
-    /// during proving, a database hiccup): hand the orders straight back.
+    /// Nothing is reserved (a failed proof's reservation is already voided)
+    /// and the cause was transient (a parent cancelled or consumed since the
+    /// matcher chose it, a prover or database hiccup): hand the orders
+    /// straight back.
     GiveBack(Vec<BookOrder>),
-    /// Nothing was reserved, but this transaction fails the same way every
-    /// time it is built (bad note, insolvent batch, execution or proving
-    /// error). Its pair groups are retried one by one, and a group that still
-    /// fails is held back with a growing delay.
+    /// Nothing is reserved (a failed proof's reservation is already voided),
+    /// but this transaction fails the same way every time it is built (bad
+    /// note, insolvent batch, execution or proving error). Its pair groups
+    /// are retried one by one, and a group that still fails is held back with
+    /// a growing delay.
     Failed,
     /// The executor cannot settle right now (no fee headroom, RPC or database
     /// unavailable). Nothing was reserved; the orders are still Active. Retry
@@ -233,6 +236,10 @@ impl PendingSettlement {
 
     fn mark_uncertain(&mut self) {
         self.attempt.status = SettlementStatus::Uncertain.as_str().to_string();
+    }
+
+    fn mark_sent(&mut self) {
+        self.attempt.status = SettlementStatus::Prepared.as_str().to_string();
     }
 }
 
@@ -608,6 +615,7 @@ async fn release_rejected_settlement(
 fn release_answer(cause: ReleaseCause, refused: Option<&NodeAnswer>) -> NodeAnswer {
     match (cause, refused) {
         (ReleaseCause::Refused, Some(answer)) => answer.clone(),
+        (ReleaseCause::NotSent, _) => NodeAnswer::NotSent,
         _ => NodeAnswer::Unclear,
     }
 }
@@ -619,9 +627,9 @@ fn build_failed(error: ExecutorError) -> BatchSubmission {
     BatchSubmission::Failed
 }
 
-/// Execution or proving failed before anything was reserved. A node RPC
-/// failure is transient and the orders go straight back; any other error
-/// repeats for this composition.
+/// Execution or proving failed. A node RPC failure is transient and the
+/// orders go straight back; any other error repeats for this composition.
+/// A failed proof's reservation is released first (`Executor::proof_failed`).
 fn execution_failed(
     batch: &ExecutionBatch,
     stage: FailedStage,
@@ -1285,7 +1293,55 @@ impl Executor {
         }
     }
 
-    /// Execute and prove once, record the fixed ID and children, then submit that
+    /// A proof failed after the reservation. Nothing reached the node, so the
+    /// settlement is voided now and its makers hear committed = false at
+    /// once. The orders then go where a failure before the reservation sent
+    /// them: back to the matcher, or retried and held as a failing group. If
+    /// the void cannot be written, reconciliation releases the settlement.
+    async fn proof_failed(
+        &self,
+        batch: &ExecutionBatch,
+        settlement: PendingSettlement,
+        error: ClientError,
+    ) -> ExecResult<BatchSubmission> {
+        let then = execution_failed(batch, FailedStage::Prove, error);
+        let attempt_id = settlement.id_bytes().to_vec();
+        // Not published: the executor still holds these orders and returns
+        // them itself.
+        let voided = self
+            .pool
+            .write(move |conn| {
+                db::postgres_db::finish_discarded_settlement_tx(
+                    conn,
+                    &attempt_id,
+                    &HashSet::new(),
+                    &NodeAnswer::NotSent,
+                )
+            })
+            .await;
+        match voided {
+            Ok(released) => {
+                if released.found {
+                    metrics::record_release(
+                        ReleaseCause::NotSent,
+                        released.update.active.len(),
+                        released.unconfirmed > 0,
+                    );
+                }
+                Ok(then)
+            }
+            Err(error) if error.is_fatal() => Err(error.into()),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "failed proof's settlement not voided; releasing it on reconciliation"
+                );
+                Ok(BatchSubmission::Uncertain(settlement))
+            }
+        }
+    }
+
+    /// Execute once, reserve, prove, record that it is sent, then submit that
     /// same transaction with bounded backoff. Never re-execute an unknown outcome.
     async fn submit_with_rpc_backoff(
         &self,
@@ -1312,12 +1368,10 @@ impl Executor {
             Ok(inputs) => inputs,
             Err(error) => return Ok(build_failed(error)),
         };
-        let proven = match self.client.lock().await.prove_transaction(&result).await {
-            Ok(proven) => proven,
-            Err(error) => return Ok(execution_failed(batch, FailedStage::Prove, error)),
-        };
-        let attempt = SettlementAttemptRow::prepared(&result);
-        let pending = match PendingSettlement::prepared(attempt, components) {
+        // Reserve before the proof, so a maker's cancel while it runs sees
+        // the order settling and waits for the result.
+        let attempt = SettlementAttemptRow::proving(&result);
+        let mut pending = match PendingSettlement::prepared(attempt, components) {
             Ok(pending) => pending,
             Err(error) => return Ok(build_failed(error)),
         };
@@ -1338,11 +1392,32 @@ impl Executor {
             Ok(()) => {}
             Err(error) if error.is_fatal() => return Err(error.into()),
             // The transaction rolled back, so nothing is reserved and nothing
-            // was submitted. A parent consumed or reclaimed during proving is
-            // the common cause; the DB filter drops it when the rest go back.
+            // was submitted. A parent cancelled or reclaimed since the matcher
+            // chose it is the common cause; the DB filter drops it when the
+            // rest go back.
             Err(error) => {
                 tracing::warn!(%error, "settlement reservation failed; returning its orders");
                 return Ok(BatchSubmission::GiveBack(batch.book_orders()));
+            }
+        }
+        let proven = match self.client.lock().await.prove_transaction(&result).await {
+            Ok(proven) => proven,
+            Err(error) => return self.proof_failed(batch, pending, error).await,
+        };
+        // Recorded before the node can have it: a `proving` attempt is
+        // released as never sent.
+        let sent_id = pending.id_bytes().to_vec();
+        match self
+            .pool
+            .write(move |conn| db::postgres_db::mark_settlement_sent_tx(conn, &sent_id))
+            .await
+        {
+            Ok(()) => pending.mark_sent(),
+            Err(error) if error.is_fatal() => return Err(error.into()),
+            // Nothing went to the node; reconciliation releases it unsent.
+            Err(error) => {
+                tracing::warn!(%error, "proven settlement not recorded; releasing it unsent");
+                return Ok(BatchSubmission::Uncertain(pending));
             }
         }
 
@@ -1469,9 +1544,17 @@ impl Executor {
     /// for the solver account's transactions over the attempt's validity window.
     async fn transaction_outcome(&self, settlement: &PendingSettlement) -> ExecResult<TxOutcome> {
         let tx_id = settlement.id();
-        if settlement.attempt.settlement_status()? == SettlementStatus::Rejected {
+        match settlement.attempt.settlement_status()? {
             // Rejected by the node at submission: it never entered the chain.
-            return Ok(TxOutcome::NeverCommits(ReleaseCause::Refused));
+            SettlementStatus::Rejected => {
+                return Ok(TxOutcome::NeverCommits(ReleaseCause::Refused));
+            }
+            // Reserved but never sent: a proof that failed, or one under way
+            // when the solver stopped.
+            SettlementStatus::Proving => {
+                return Ok(TxOutcome::NeverCommits(ReleaseCause::NotSent));
+            }
+            SettlementStatus::Prepared | SettlementStatus::Uncertain => {}
         }
         let record = match self
             .client
@@ -1614,9 +1697,9 @@ impl Executor {
         Ok(true)
     }
 
-    /// A crash may occur after the PostgreSQL prepare write but before the client
-    /// stores submission. Re-proving and submitting this *same* executed result
-    /// retains its ID. A deliberate rejection is ambiguous if the first copy
+    /// A crash may occur after the write that marks the attempt sent but
+    /// before the client stores submission. Re-proving and submitting this
+    /// *same* executed result retains its ID. A deliberate rejection is ambiguous if the first copy
     /// already landed, so it is quarantined rather than reactivating parents.
     async fn retry_recorded_transaction(
         &self,
@@ -2413,6 +2496,11 @@ mod recovery_tests {
         assert_eq!(
             release_answer(ReleaseCause::Refused, None),
             NodeAnswer::Unclear
+        );
+        // Never sent, in this run or before a restart: the node had nothing.
+        assert_eq!(
+            release_answer(ReleaseCause::NotSent, None),
+            NodeAnswer::NotSent
         );
         for cause in [ReleaseCause::Dropped, ReleaseCause::Expired] {
             assert_eq!(release_answer(cause, None), NodeAnswer::Unclear);

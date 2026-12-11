@@ -19,7 +19,7 @@ The maker locks the tokens it offers in a **PSWAP note** (a Miden note that offe
 1. **Save every command before sending it** (request ID, sequence, payload; for a submit also the note bytes and lineage ID). On a lost reply, resend the identical command; never mint a new request ID for it. `ALREADY_EXISTS` means a request ID or sequence was reused for something different: a bug, never success.
 2. **One sequence counter per maker**, shared by every process and key. `CancelAll` cancels orders whose submit sequence is lower than the cancel's.
 3. **Persist the event cursor together with the event's effect**, and reconnect `StreamEvents` from it. Events are numbered contiguously per maker.
-4. **Book a fill only on `SettlementResolved` with `committed = true`.** `SettlementPending` is a reservation, not a fill.
+4. **Book a fill only on `SettlementResolved` with `committed = true`.** `SettlementPending` (reserved, being proved) and `SettlementSubmitted` (proven, sent to the node) are not fills.
 5. **Cancel by lineage ID** (47 bytes: creator account ID ‖ serial words with `serial[3] − depth`). Compute it once from the original note; it is the same for all remainders. See `example/src/wallet.rs::lineage_id`.
 6. **A cancel stops matching; it does not return funds.** Reclaim the note (consume it from your own account) after any settlement counted in the cancel's `settling` has resolved.
 7. **Keep the original note bytes** of every order. You need them to reclaim, and to rebuild payback and remainder notes for private paybacks (guide, section 10).

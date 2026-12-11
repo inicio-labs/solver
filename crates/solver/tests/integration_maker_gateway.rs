@@ -33,6 +33,7 @@ use common::maker::{
     expect_no_event, free_port, is_order_status, register_maker, wait_for_event, MakerClient,
 };
 use common::node_like::NodeLikeRpc;
+use common::prover::{Gate, GatedFactory, GatedProver};
 use common::{
     build_test_client, temp_paths, wait_for_submitted_settlement, MockClientFactory, PgSchema,
 };
@@ -225,6 +226,8 @@ struct Scenario {
     obs_port: u16,
     gateway: MakerClient,
     events: common::maker::EventFeed,
+    /// The executor's prover: open unless a test holds or fails it.
+    prover: Arc<GatedProver>,
     cancel: CancellationToken,
     solver: tokio::task::JoinHandle<Result<()>>,
     // Stops serving prices when dropped.
@@ -333,11 +336,15 @@ impl Scenario {
             quote_feed: Default::default(),
         };
         let api_key = register_maker(&pg.url, "mm1").await?;
-        let factory: Arc<dyn solver::ClientFactory> = Arc::new(MockClientFactory {
-            rpc: rpc.clone(),
-            ingest_store,
-            executor_store: solver_store,
-            keystore: solver_keystore,
+        let prover = GatedProver::new(Gate::Open);
+        let factory: Arc<dyn solver::ClientFactory> = Arc::new(GatedFactory {
+            inner: MockClientFactory {
+                rpc: rpc.clone(),
+                ingest_store,
+                executor_store: solver_store,
+                keystore: solver_keystore,
+            },
+            prover: prover.clone(),
         });
         let cancel = CancellationToken::new();
         let solver_cancel = cancel.clone();
@@ -369,6 +376,7 @@ impl Scenario {
             obs_port,
             gateway,
             events,
+            prover,
             cancel,
             solver,
             _binance: binance,
@@ -664,6 +672,13 @@ async fn a_maker_order_goes_live_after_its_note_lands_and_trades() -> Result<()>
                     })
                     .await
                     .context("no SettlementPending for the maker")?;
+                    let order_id = order.id().to_bytes();
+                    wait_for_event(&mut s.events, Duration::from_secs(60), |kind| {
+                        matches!(kind, proto::event_body::Kind::SettlementSubmitted(sent)
+                            if sent.note_id == order_id)
+                    })
+                    .await
+                    .context("no SettlementSubmitted for the maker")?;
                     s.prove_until_committed().await?;
                     let (status, lineage) = s.state(&order).await?;
                     ensure!(
@@ -1147,6 +1162,9 @@ async fn settling_loser(s: &mut Scenario) -> Result<()> {
                     let fill = pending.fill.as_ref().map_or(&[][..], |f| &f.note_id[..]);
                     format!("{} pending", name(fill))
                 }
+                Some(proto::event_body::Kind::SettlementSubmitted(sent)) => {
+                    format!("{} submitted", name(&sent.note_id))
+                }
                 Some(proto::event_body::Kind::SettlementResolved(resolved)) => {
                     let result = resolved.result.clone().unwrap_or_default();
                     format!(
@@ -1166,6 +1184,7 @@ async fn settling_loser(s: &mut Scenario) -> Result<()> {
         feed == [
             "ask Live \"\"",
             "ask pending",
+            "ask submitted",
             "bid Live \"\"",
             "ask resolved committed=true fill=true Cancelled \"self_trade_prevention\"",
         ],
@@ -1175,6 +1194,176 @@ async fn settling_loser(s: &mut Scenario) -> Result<()> {
 }
 
 /// The solver's `/metrics` text.
+/// The maker's order is live and a user's buy matches it; the settlement is
+/// reserved and its proof held. Returns the maker's order, its lineage ID
+/// and the user's order.
+async fn matched_while_proving(s: &mut Scenario) -> Result<(Note, Vec<u8>, Note)> {
+    s.prover.set(Gate::Hold);
+    let (request, order) = s.maker_order()?;
+    s.send(s.maker, request).await?;
+    s.submit(&order).await?;
+    s.rpc.prove_block();
+    s.wait_for_live(&order, Duration::from_secs(120)).await?;
+    let user = s.user_buys().await?;
+    let seen = wait_for_event(&mut s.events, Duration::from_secs(120), |kind| {
+        matches!(kind, proto::event_body::Kind::SettlementPending(_))
+    })
+    .await
+    .context("no SettlementPending while the proof is held")?;
+    let lineage = seen
+        .last()
+        .map(|e| e.lineage_id.clone())
+        .unwrap_or_default();
+    // The reservation commits, then the proof starts.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while s.prover.held() != 1 {
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "{} proofs held",
+            s.prover.held()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    ensure!(
+        s.state_of(&order).await?.as_deref() == Some("settling"),
+        "the maker's order is {:?} while its proof runs",
+        s.state_of(&order).await?
+    );
+    Ok((order, lineage, user))
+}
+
+/// The maker cancels while the solver proves: the reply counts the order as
+/// settling, and the settlement goes through.
+#[tokio::test]
+#[ignore = "requires SOLVER_TEST_DATABASE_URL"]
+async fn a_cancel_while_proving_reports_settling_and_the_fill_stands() -> Result<()> {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(Scenario::run(
+            |_| {},
+            |s| {
+                Box::pin(async move {
+                    let (order, lineage, _) = matched_while_proving(s).await?;
+                    let reply = s.gateway.cancel_order(&lineage).await?;
+                    ensure!(
+                        matches!(
+                            reply.result,
+                            Some(proto::command_reply::Result::Stopped(proto::Stopped {
+                                settling: 1
+                            }))
+                        ),
+                        "cancel reply: {reply:?}"
+                    );
+
+                    s.prover.set(Gate::Open);
+                    let order_id = order.id().to_bytes();
+                    wait_for_event(&mut s.events, Duration::from_secs(120), |kind| {
+                        matches!(kind, proto::event_body::Kind::SettlementSubmitted(sent)
+                            if sent.note_id == order_id)
+                    })
+                    .await
+                    .context("no SettlementSubmitted after the proof")?;
+                    let seen = s.prove_until_committed().await?;
+                    let Some(proto::event_body::Kind::SettlementResolved(resolved)) = seen
+                        .last()
+                        .and_then(|e| e.body.as_ref())
+                        .and_then(|b| b.kind.clone())
+                    else {
+                        return Err(anyhow!("no SettlementResolved: {seen:?}"));
+                    };
+                    let result = resolved.result.unwrap_or_default();
+                    ensure!(
+                        result.status() == proto::ResultingStatus::FullyFilled,
+                        "result {result:?}"
+                    );
+                    ensure!(
+                        s.state(&order).await?.0 == "executed",
+                        "the maker's order is {:?}",
+                        s.state(&order).await?
+                    );
+                    Ok(())
+                })
+            },
+        ))
+        .await
+}
+
+/// The proof fails after the maker cancelled: the settlement is voided at
+/// once, the maker hears committed = false with its cancel as the reason,
+/// and the user's order is free again.
+#[tokio::test]
+#[ignore = "requires SOLVER_TEST_DATABASE_URL"]
+async fn a_failed_proof_voids_the_settlement_at_once() -> Result<()> {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(Scenario::run(
+            |_| {},
+            |s| {
+                Box::pin(async move {
+                    let (order, lineage, user) = matched_while_proving(s).await?;
+                    let reply = s.gateway.cancel_order(&lineage).await?;
+                    ensure!(
+                        matches!(
+                            reply.result,
+                            Some(proto::command_reply::Result::Stopped(proto::Stopped {
+                                settling: 1
+                            }))
+                        ),
+                        "cancel reply: {reply:?}"
+                    );
+
+                    s.prover.set(Gate::Fail);
+                    let seen = wait_for_event(&mut s.events, Duration::from_secs(10), |kind| {
+                        matches!(kind, proto::event_body::Kind::SettlementResolved(_))
+                    })
+                    .await
+                    .context("no SettlementResolved after the failed proof")?;
+                    ensure!(
+                        !seen.iter().any(|e| matches!(
+                            e.body.as_ref().and_then(|b| b.kind.as_ref()),
+                            Some(proto::event_body::Kind::SettlementSubmitted(_))
+                        )),
+                        "a settlement that was never sent reported SettlementSubmitted: {seen:?}"
+                    );
+                    let Some(proto::event_body::Kind::SettlementResolved(resolved)) = seen
+                        .last()
+                        .and_then(|e| e.body.as_ref())
+                        .and_then(|b| b.kind.clone())
+                    else {
+                        return Err(anyhow!("no SettlementResolved: {seen:?}"));
+                    };
+                    ensure!(
+                        !resolved.committed,
+                        "the failed proof committed: {resolved:?}"
+                    );
+                    let result = resolved.result.unwrap_or_default();
+                    ensure!(
+                        result.status() == proto::ResultingStatus::Cancelled
+                            && result.reason == "maker_cancel",
+                        "result {result:?}"
+                    );
+                    // Both orders leave the settlement; the maker's stop keeps
+                    // its order out of the book.
+                    for (name, note) in [("maker's", &order), ("user's", &user)] {
+                        ensure!(
+                            s.state_of(note).await?.as_deref() == Some("active"),
+                            "the {name} order is {:?}",
+                            s.state_of(note).await?
+                        );
+                    }
+                    s.grew(
+                        "solver_settlements_released_total",
+                        "cause=\"not_sent\"",
+                        |d| d == 1.0,
+                    )
+                    .await?;
+                    Ok(())
+                })
+            },
+        ))
+        .await
+}
+
 async fn scrape(obs_port: u16) -> Result<String> {
     Ok(reqwest::get(format!("http://127.0.0.1:{obs_port}/metrics"))
         .await?

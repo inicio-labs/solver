@@ -196,12 +196,14 @@ message MakerEvent {
   EventBody body = 5;
 }
 
-// The V1 feed is frozen at these three events (ADR 0003).
+// ADR 0003's three events, and SettlementSubmitted (ADR 0010). A client
+// that does not know a kind sees a body without one and can skip it.
 message EventBody {
   oneof kind {
     OrderStatus order_status = 1;
     SettlementPending settlement_pending = 2;
     SettlementResolved settlement_resolved = 3;
+    SettlementSubmitted settlement_submitted = 4;
   }
 }
 
@@ -257,14 +259,26 @@ message InputFill {
   bytes remainder_note_id = 8;
 }
 
-// A settlement transaction reserved this order and may be
-// broadcast. Nothing is filled until SettlementResolved says committed.
+// A settlement transaction reserved this order and is being proved (a few
+// seconds; at most the solver's prover timeout, 45 s by default). Nothing is
+// filled until SettlementResolved says committed. If the proof fails, the
+// next event for this order is SettlementResolved with committed = false.
 message SettlementPending {
   bytes tx_id = 1;
   reserved 2;
   reserved "fills";
   // The intended fill for this order.
   InputFill fill = 3;
+}
+
+// The settlement's proof is done and its transaction is going to the node.
+// From here SettlementResolved can take until the transaction commits or
+// expires: at most 20 blocks after the solver started it. Sent once per order
+// in the settlement, after its SettlementPending.
+message SettlementSubmitted {
+  bytes tx_id = 1;
+  // Your order's note in this settlement (SettlementPending's fill.note_id).
+  bytes note_id = 2;
 }
 
 enum ResultingStatus {

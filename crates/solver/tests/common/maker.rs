@@ -105,6 +105,16 @@ impl MakerClient {
         Ok(self.client.submit_order(request).await?.into_inner())
     }
 
+    /// Cancel the order of `lineage_id`; returns the gateway's reply.
+    pub async fn cancel_order(&mut self, lineage_id: &[u8]) -> Result<proto::CommandReply> {
+        let message = proto::CancelOrderRequest {
+            header: Some(self.next_header("cancel")),
+            lineage_id: lineage_id.to_vec(),
+        };
+        let request = self.request(message);
+        Ok(self.client.cancel_order(request).await?.into_inner())
+    }
+
     /// The maker's event feed from the first event.
     pub async fn events(&mut self) -> Result<EventFeed> {
         let request = self.request(proto::StreamEventsRequest { after_seq: 0 });

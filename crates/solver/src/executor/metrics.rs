@@ -107,6 +107,9 @@ pub(crate) enum ReleaseCause {
     /// unseen. This includes a submission the node accepted while the client
     /// failed to record it, so `Dropped` is a lower bound.
     Expired,
+    /// It never reached the node: its proof failed, or the solver stopped
+    /// while proving it.
+    NotSent,
 }
 
 /// The node's reason for refusing a submission.

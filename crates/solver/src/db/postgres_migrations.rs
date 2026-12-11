@@ -209,6 +209,38 @@ mod tests {
         Ok(())
     }
 
+    /// Reverting the proving migration hands a `proving` attempt to the
+    /// previous binary as `prepared`, which proves and submits it again.
+    #[test]
+    #[ignore = "requires SOLVER_TEST_DATABASE_URL and a local PostgreSQL service"]
+    fn the_proving_migration_reverts_to_prepared() -> Result<()> {
+        let mut fixture = TestSchema::migrated()?;
+        let conn = &mut fixture.conn;
+        conn.batch_execute(
+            "INSERT INTO settlement_attempts (tx_id, tx_result, status)
+             VALUES (decode('fe', 'hex'), decode('ab', 'hex'), 'proving')",
+        )?;
+        crate::db::postgres_test::revert_after(conn, "20261212000001")?;
+        assert_eq!(revert_last(conn)?, "20261212000001");
+        #[derive(QueryableByName)]
+        struct Status {
+            #[diesel(sql_type = Text)]
+            status: String,
+        }
+        let status = diesel::sql_query("SELECT status FROM settlement_attempts")
+            .get_result::<Status>(conn)?
+            .status;
+        assert_eq!(status, "prepared");
+        assert!(
+            conn.batch_execute("UPDATE settlement_attempts SET status = 'proving'")
+                .is_err(),
+            "the reverted check still admits proving"
+        );
+        migrate(conn)?;
+        conn.batch_execute("UPDATE settlement_attempts SET status = 'proving'")?;
+        Ok(())
+    }
+
     /// The watcher-index migration adds the partial index and the `orders`
     /// vacuum settings. Its revert removes both and leaves any other
     /// per-table setting, such as one an operator set by hand, as it is.

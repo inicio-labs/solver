@@ -43,7 +43,7 @@ struct Rig {
     door: OrdersDoor,
     cancel: CancellationToken,
     committed: Note,
-    /// Orders that reached the solver's ingest.
+    /// Orders that reached the solver's door.
     asked: Arc<AtomicUsize>,
     context: watch::Sender<Arc<QuoteContext>>,
 }
@@ -56,7 +56,7 @@ fn pair_of(note: &Note) -> (TokenId, TokenId) {
 }
 
 /// A door whose node holds `committed`, linked (unless `link` is false) to a
-/// solver whose ingest answers every order as live, and that trades
+/// solver whose door answers every order as live, and that trades
 /// `committed`'s pair.
 async fn rig(link: bool, genesis_matches: bool) -> Rig {
     rig_with(link, genesis_matches, true).await

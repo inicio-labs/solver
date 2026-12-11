@@ -372,18 +372,6 @@ pub async fn start(
     //     startup failure surfaces at the gate below instead of dying silently
     //     in a detached thread. The thread bodies live next to the code they
     //     run — `crate::ingest` / `crate::executor`.
-    // Wallet orders (docs/wallet-orders.md): ingest's door, opened by the
-    // order link once ingest is ready.
-    let (door, door_tx) = if config.quote_feed.orders {
-        let (door_tx, requests) = tokio::sync::mpsc::channel(crate::order_link::DOOR_QUEUE);
-        let traded = market_plan.clearing_pairs().collect();
-        (
-            Some(crate::wallet_order::door::Door { requests, traded }),
-            Some(door_tx),
-        )
-    } else {
-        (None, None)
-    };
     // The spend watch's door opens before ingest's boot sends it every open
     // order; the watcher thread drains it once started below.
     let spend_inbox = db_pool
@@ -400,7 +388,6 @@ pub async fn start(
         last_sync_handle,
         solver_id,
         clearing_bootstrap,
-        door,
     )?;
     // Finish durable-note recovery and book hydration before the executor can
     // confirm/reactivate attempts. This prevents a stale startup snapshot from
@@ -414,10 +401,35 @@ pub async fn start(
         let error = error.context("ingest startup recovery failed");
         return Err(abort_startup(&cancel, threads, error).await);
     }
-    // 11b. ORDER LINK THREAD (docs/wallet-orders.md): dials the quote hosts'
-    //      order listeners and feeds wallet orders to ingest's door. Outside
-    //      the shutdown join: nothing a quote host does can stop the solver.
-    if let Some(door_tx) = door_tx {
+    // 11b. WALLET ORDER DOOR + ORDER LINK THREADS (docs/wallet-orders.md),
+    //      once ingest's recovery and book hydration are done. The door serves
+    //      wallet orders one at a time with its own node connection; its end
+    //      stops the solver. The order link dials the quote hosts' order
+    //      listeners and feeds the door; it is outside the shutdown join, so
+    //      nothing a quote host does can stop the solver.
+    if config.quote_feed.orders {
+        let (door_tx, requests) = tokio::sync::mpsc::channel(crate::order_link::DOOR_QUEUE);
+        let door = crate::wallet_order::door::Door {
+            requests,
+            traded: market_plan.clearing_pairs().collect(),
+        };
+        let spawned = crate::wallet_order::door::spawn_door_thread(
+            factory.clone(),
+            door,
+            db_pool.clone(),
+            channels.book_tx.clone(),
+            solver_id,
+            cancel.clone(),
+        );
+        match spawned {
+            Ok((thread, ready_rx)) => {
+                threads.push(("wallet-door", thread));
+                if let Err(error) = ready(ready_rx, "wallet-door").await {
+                    return Err(abort_startup(&cancel, threads, error).await);
+                }
+            }
+            Err(error) => return Err(abort_startup(&cancel, threads, error).await),
+        }
         let linked = start_order_link(
             &factory,
             &config,

@@ -1,7 +1,8 @@
 //! The solver's order link thread. For each configured quote host it
 //! connects, says hello, and serves the host's wallet orders: each request's
-//! note is checked here (so hostile bytes never reach ingest), handed to
-//! ingest's door without waiting for room, and its answer written back. A
+//! note is checked here (so hostile bytes never reach the door), handed to
+//! the wallet order door without waiting for room, and its answer written
+//! back. A
 //! link that fails or goes quiet reconnects with backoff; a task that panics
 //! is restarted. The thread is outside the solver's shutdown join: nothing a
 //! quote host does can stop the solver.
@@ -40,7 +41,7 @@ pub struct Linking {
     /// The hello every link of this process sends.
     pub hello: proto::LinkHello,
     pub solver_id: AccountId,
-    /// Ingest's door.
+    /// The wallet order door.
     pub door: mpsc::Sender<DoorRequest>,
 }
 
@@ -195,7 +196,7 @@ fn serve(
         return;
     };
     // Checked here, under catch_unwind, so bytes from the quote host never
-    // reach ingest's thread unchecked.
+    // reach the door's thread unchecked.
     let solver_id = linking.solver_id;
     let checked = std::panic::catch_unwind(|| check_structure(&request.note, solver_id));
     match checked {

@@ -3,7 +3,8 @@
 //! the solver's host takes no incoming connection.
 //!
 //! - [`solver`]: the solver's link thread. It dials each quote host, sends a
-//!   hello, checks each request's note and hands it to ingest's door, and
+//!   hello, checks each request's note and hands it to the wallet order
+//!   door, and
 //!   writes the answer back.
 //! - [`host`]: the quote host's end. It keeps one link under the feed's
 //!   session rule and lets the HTTP door ask it.
@@ -42,7 +43,7 @@ pub const MAX_FRAME_BYTES: usize = crate::wallet_order::MAX_NOTE_BYTES + 1024;
 pub const HEARTBEAT: Duration = Duration::from_secs(1);
 /// This long without a frame ends the link.
 pub const SILENCE: Duration = Duration::from_secs(5);
-/// Wallet orders waiting for ingest at most; more are told to retry.
+/// Wallet orders waiting for the door at most; more are told to retry.
 pub const DOOR_QUEUE: usize = 16;
 /// The longest a request may ask the solver to wait.
 pub const MAX_WAIT: Duration = Duration::from_secs(10);

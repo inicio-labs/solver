@@ -322,8 +322,19 @@ async fn a_private_wallet_order_is_taken_half_filled_and_its_reclaimed_remainder
                 }
                 anyhow::ensure!(
                     retired,
-                    "the executor never retired the reclaimed private remainder"
+                    "the reclaimed private remainder was never retired"
                 );
+                // The spend watch saw both spends: alice's order (our
+                // settlement) and her reclaimed remainder.
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                while solver::spend_watch::spends_found() < 2 {
+                    anyhow::ensure!(
+                        std::time::Instant::now() < deadline,
+                        "the spend watch found {} spends, not 2",
+                        solver::spend_watch::spends_found()
+                    );
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
                 // Alice's original order is done.
                 anyhow::ensure!(post(&link, &rpc, &alice_order).await? == State::Done);
                 Ok(())

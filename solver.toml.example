@@ -80,6 +80,9 @@ admin_port = 3001
 # While the executor cannot settle (no fee headroom, node RPC or PostgreSQL
 # unavailable) it pauses and re-checks this often. Defaults to 5000.
 # verify_interval_ms = 5000
+# How often the spend watch asks the node whether watched order notes were
+# spent (docs/spend-watch.md). 100..=2000; defaults to 1000.
+# spend_watch_interval_ms = 1000
 # How fresh the last successful sync must be for /readyz to return 200.
 # Defaults to 60s. Bump if chain block time + RPC latency exceeds 60s
 # under normal conditions.

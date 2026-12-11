@@ -35,6 +35,8 @@ pub(crate) enum ConfigError {
     InvalidPricePrecision(String),
     #[error("rpc.prover_timeout_ms must be at least 1")]
     ZeroProverTimeout,
+    #[error("engine.spend_watch_interval_ms must be 100..=2000, got {0}")]
+    SpendWatchInterval(u64),
     #[error("binance.{0} must be set to a positive value")]
     ZeroBinanceSetting(&'static str),
     #[error("binance.{name} {url:?} must be a {}:// or {}:// URL with a host and no path or query", .schemes[0], .schemes[1])]
@@ -324,6 +326,10 @@ pub struct EngineConfig {
     /// keeps orders live meanwhile. Defaults to 5000.
     #[serde(default = "default_verify_interval_ms")]
     pub verify_interval_ms: u64,
+    /// How often the spend watch asks the node whether watched order notes
+    /// were spent (docs/spend-watch.md). 100..=2000; defaults to 1000.
+    #[serde(default = "default_spend_watch_interval_ms")]
+    pub spend_watch_interval_ms: u64,
 
     // ── Public price-query HTTP API (wallets fetch token prices) ──────────────
     // The endpoint we SERVE, from the Binance snapshot. It runs on its own OS
@@ -481,6 +487,10 @@ fn default_readiness_freshness_secs() -> u64 {
 
 fn default_verify_interval_ms() -> u64 {
     5_000
+}
+
+fn default_spend_watch_interval_ms() -> u64 {
+    1_000
 }
 
 fn default_price_query_port() -> u16 {
@@ -705,6 +715,11 @@ impl SolverConfig {
     fn validate(&self) -> std::result::Result<(), ConfigError> {
         if self.rpc.prover_timeout_ms == 0 {
             return Err(ConfigError::ZeroProverTimeout);
+        }
+        if !(100..=2_000).contains(&self.engine.spend_watch_interval_ms) {
+            return Err(ConfigError::SpendWatchInterval(
+                self.engine.spend_watch_interval_ms,
+            ));
         }
         if PricePrecision::parse(&self.engine.price_precision).is_none() {
             return Err(ConfigError::InvalidPricePrecision(

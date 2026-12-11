@@ -291,6 +291,7 @@ pub async fn start(
         feed_metrics.clone(),
     );
     let last_sync_handle = obs_state.last_sync_handle();
+    let spend_watch_handle = obs_state.spend_watch_handle();
 
     // 7. Build the PipelineConfig.
     let binance_tokens = market_plan.tokens().collect();
@@ -383,6 +384,12 @@ pub async fn start(
     } else {
         (None, None)
     };
+    // The spend watch's door opens before ingest's boot sends it every open
+    // order; the watcher thread drains it once started below.
+    let spend_inbox = db_pool
+        .spend_door()
+        .open()
+        .ok_or_else(|| anyhow!("spend watch door already open"))?;
     let (ingest_thread, ingest_ready_rx) = crate::ingest::spawn_ingest_thread(
         factory.clone(),
         db_pool.clone(),
@@ -425,6 +432,27 @@ pub async fn start(
                 abort_startup(&cancel, threads, error.context("start the order link")).await,
             );
         }
+    }
+    // 11c. SPEND WATCH THREAD (docs/spend-watch.md): asks the node whether
+    //      watched order notes were spent and retires their orders. Its end
+    //      stops the solver.
+    let spawned = crate::spend_watch::spawn_spend_watch_thread(
+        factory.clone(),
+        spend_inbox,
+        db_pool.clone(),
+        channels.book_tx.clone(),
+        Duration::from_millis(config.engine.spend_watch_interval_ms),
+        cancel.clone(),
+        spend_watch_handle,
+    );
+    match spawned {
+        Ok((thread, ready_rx)) => {
+            threads.push(("spend-watch", thread));
+            if let Err(error) = ready(ready_rx, "spend-watch").await {
+                return Err(abort_startup(&cancel, threads, error).await);
+            }
+        }
+        Err(error) => return Err(abort_startup(&cancel, threads, error).await),
     }
     let spawned = crate::executor::spawn_executor_thread(
         factory.clone(),

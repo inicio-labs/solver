@@ -409,7 +409,11 @@ impl SyncResult {
         }
         let consumed: HashSet<_> = consumed_notes.into_iter().collect();
         let consumed_bytes: Vec<_> = consumed.iter().map(|id| id.to_bytes().to_vec()).collect();
-        db::postgres_db::mark_orders_onchain_nullified_tx(conn, &consumed_bytes)?;
+        db::postgres_db::mark_orders_onchain_nullified_tx(
+            conn,
+            crate::spend_watch::SpendSource::Ingest,
+            &consumed_bytes,
+        )?;
         update
             .active
             .retain(|order| !consumed.contains(&order.id()));

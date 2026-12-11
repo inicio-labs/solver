@@ -11,11 +11,13 @@
 //!   supervisor (systemd, k8s liveness) that the process is alive and able
 //!   to serve HTTP. If this fails the supervisor should restart the process.
 //!
-//! * `GET /readyz` — returns `200 OK` only when both:
+//! * `GET /readyz` — returns `200 OK` only when all of:
 //!     1. A PostgreSQL read answers and the writer session still holds its
 //!        ownership lock (the schema is verified once, at startup).
 //!     2. The time since the last successful `sync_state` is below the
 //!        configured freshness threshold.
+//!     3. The time since the spend watch's last finished round is below the
+//!        same threshold.
 //!   Otherwise returns `503 Service Unavailable` with a short text body
 //!   indicating which check failed. Used by load balancers / k8s readiness
 //!   probes to stop routing traffic during transient degradation WITHOUT
@@ -47,6 +49,10 @@ use crate::types::{now_unix, BookUpdate, ExecutionBatch};
 pub struct ObsState {
     pub db_pool: DbPool,
     pub last_sync_unix_seconds: Arc<AtomicU64>,
+    /// When the spend watch last finished a round in which every check
+    /// worked; starts at "now" like
+    /// `last_sync_unix_seconds`.
+    pub spend_watch_unix_seconds: Arc<AtomicU64>,
     pub readiness_freshness_secs: u64,
     /// Read only for their remaining capacity in `/metrics`.
     book_tx: mpsc::Sender<BookUpdate>,
@@ -68,6 +74,7 @@ impl ObsState {
         Self {
             db_pool,
             last_sync_unix_seconds: Arc::new(AtomicU64::new(now_unix())),
+            spend_watch_unix_seconds: Arc::new(AtomicU64::new(now_unix())),
             readiness_freshness_secs,
             book_tx,
             exec_tx,
@@ -89,6 +96,11 @@ impl ObsState {
     /// just bumps the Arc<AtomicU64> rather than passing the whole state.
     pub fn last_sync_handle(&self) -> Arc<AtomicU64> {
         self.last_sync_unix_seconds.clone()
+    }
+
+    /// Handle for the spend watch to record finished rounds.
+    pub fn spend_watch_handle(&self) -> Arc<AtomicU64> {
+        self.spend_watch_unix_seconds.clone()
     }
 }
 
@@ -494,6 +506,10 @@ async fn metrics(
         &mut body,
         state.last_sync_unix_seconds.load(Ordering::Relaxed),
     );
+    crate::spend_watch::render(
+        &mut body,
+        state.spend_watch_unix_seconds.load(Ordering::Relaxed),
+    );
     append_maker_metrics(&mut body, crate::gateway::watcher_gauges());
     append_book_metrics(&mut body);
     crate::gateway::metrics::render(&mut body);
@@ -523,6 +539,25 @@ async fn readyz(State(state): State<ObsState>) -> (StatusCode, String) {
             StatusCode::SERVICE_UNAVAILABLE,
             format!(
                 "sync stale: {}s since last successful sync (threshold {}s)",
+                age, state.readiness_freshness_secs
+            ),
+        );
+    }
+
+    // 3. Spend watch rounds recent enough? A watcher that cannot reach the
+    //    node or write its spends leaves spent orders in the book.
+    let last = state.spend_watch_unix_seconds.load(Ordering::Relaxed);
+    let age = now_unix().saturating_sub(last);
+    if age > state.readiness_freshness_secs {
+        tracing::warn!(
+            age_secs = age,
+            threshold_secs = state.readiness_freshness_secs,
+            "readyz: spend watch stale"
+        );
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "spend watch stale: {}s since its last round (threshold {}s)",
                 age, state.readiness_freshness_secs
             ),
         );

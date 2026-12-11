@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::error::{DbError, DbResult};
+use crate::spend_watch::SpendSource;
 use diesel::pg::PgConnection;
 use diesel::prelude::*;
 use miden_protocol::crypto::utils::{Deserializable, Serializable, SliceReader};
@@ -183,29 +184,72 @@ pub fn live_book_update_tx(
 /// retired too: confirmation still marks it Executed if our transaction was
 /// the consumer, and a discarded settlement only releases parents that are
 /// still Settling, so a consumed parent can never return to the book.
+/// `source` names the path that saw the spend, for the spend counter.
 pub fn mark_orders_onchain_nullified_tx(
     conn: &mut PgConnection,
+    source: SpendSource,
     note_ids: &[Vec<u8>],
 ) -> DbResult<usize> {
+    Ok(mark_spent_tx(
+        conn,
+        source,
+        note_ids,
+        &[
+            OrderStatus::Active,
+            OrderStatus::Settling,
+            OrderStatus::Stopped,
+            OrderStatus::Waiting,
+        ],
+    )?
+    .len())
+}
+
+/// The spend watch's write (`crate::spend_watch`): retire the orders among
+/// `note_ids` that are active, stopped or waiting. An order in a settlement
+/// belongs to the executor, which confirms it by our transaction or releases
+/// it after checking its note; a closed order is left as it is. Returns the
+/// IDs of the orders it changed: only those leave the matcher's book here.
+pub fn retire_watched_spends_tx(
+    conn: &mut PgConnection,
+    note_ids: &[Vec<u8>],
+) -> DbResult<Vec<Vec<u8>>> {
+    mark_spent_tx(
+        conn,
+        SpendSource::Watcher,
+        note_ids,
+        &[
+            OrderStatus::Active,
+            OrderStatus::Stopped,
+            OrderStatus::Waiting,
+        ],
+    )
+}
+
+fn mark_spent_tx(
+    conn: &mut PgConnection,
+    source: SpendSource,
+    note_ids: &[Vec<u8>],
+    from: &[OrderStatus],
+) -> DbResult<Vec<Vec<u8>>> {
     if note_ids.is_empty() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
     let mut sorted = note_ids.to_vec();
     sorted.sort();
     sorted.dedup();
+    // Reports only orders the maker sees live, never a Settling one.
     super::maker_db::report_spent_tx(conn, &sorted)?;
-    Ok(
-        diesel::update(orders::table.filter(orders::note_id.eq_any(sorted)).filter(
-            orders::status.eq_any([
-                OrderStatus::Active.as_str(),
-                OrderStatus::Settling.as_str(),
-                OrderStatus::Stopped.as_str(),
-                OrderStatus::Waiting.as_str(),
-            ]),
-        ))
-        .set(orders::status.eq(OrderStatus::OnchainNullified.as_str()))
-        .execute(conn)?,
+    let from: Vec<&str> = from.iter().map(|status| status.as_str()).collect();
+    let changed = diesel::update(
+        orders::table
+            .filter(orders::note_id.eq_any(sorted))
+            .filter(orders::status.eq_any(from)),
     )
+    .set(orders::status.eq(OrderStatus::OnchainNullified.as_str()))
+    .returning(orders::note_id)
+    .get_results::<Vec<u8>>(conn)?;
+    crate::spend_watch::count_spent(source, changed.len());
+    Ok(changed)
 }
 
 /// Of `rows` (key, serialized note, lineage), the private orders that are not
@@ -261,6 +305,56 @@ pub fn open_private_user_notes_tx(conn: &mut PgConnection) -> DbResult<Vec<Note>
     Ok(private_user_orders(conn, rows)?
         .into_iter()
         .map(|((), note)| note)
+        .collect())
+}
+
+/// The notes of every open order (active, stopped, waiting or in a
+/// settlement), for the spend watch at boot. Left out: the root of a lineage
+/// that went live at accept and was rejected (closed by the cap, or refused),
+/// since its note may never land and would be watched for good; its
+/// remainders (depth > 0) are kept, our settlement created them. A row whose
+/// note does not parse is skipped with a warning, as hydration does.
+pub fn open_order_notes_tx(conn: &mut PgConnection) -> DbResult<Vec<Note>> {
+    /// Stored note, lineage, depth.
+    type Row = (Vec<u8>, Option<Vec<u8>>, Option<i64>);
+    let rows: Vec<Row> = orders::table
+        .filter(orders::status.eq_any([
+            OrderStatus::Active.as_str(),
+            OrderStatus::Stopped.as_str(),
+            OrderStatus::Waiting.as_str(),
+            OrderStatus::Settling.as_str(),
+        ]))
+        .select((orders::raw_data, orders::lineage_id, orders::depth))
+        .load(conn)?;
+    let roots: Vec<&Vec<u8>> = rows
+        .iter()
+        .filter(|(_, _, depth)| depth.unwrap_or(0) == 0)
+        .filter_map(|(_, lineage, _)| lineage.as_ref())
+        .collect();
+    let never_landed: HashSet<Vec<u8>> = if roots.is_empty() {
+        HashSet::new()
+    } else {
+        maker_lineages::table
+            .filter(maker_lineages::lineage_id.eq_any(roots))
+            .filter(maker_lineages::accept_block.is_not_null())
+            .filter(maker_lineages::state.eq(maker_db::LineageState::Rejected.as_str()))
+            .select(maker_lineages::lineage_id)
+            .load::<Vec<u8>>(conn)?
+            .into_iter()
+            .collect()
+    };
+    Ok(rows
+        .into_iter()
+        .filter(|(_, lineage, depth)| {
+            depth.unwrap_or(0) > 0 || !lineage.as_ref().is_some_and(|l| never_landed.contains(l))
+        })
+        .filter_map(|(raw, _, _)| match Note::read_from_bytes(&raw) {
+            Ok(note) => Some(note),
+            Err(error) => {
+                tracing::warn!(%error, "spend watch: skipping open order whose stored note does not parse");
+                None
+            }
+        })
         .collect())
 }
 
@@ -324,7 +418,7 @@ pub fn retire_spent_private_orders_tx(
         .into_iter()
         .map(|(note_id, note)| (note_id, note.id()))
         .unzip();
-    mark_orders_onchain_nullified_tx(conn, &retire)?;
+    mark_orders_onchain_nullified_tx(conn, SpendSource::Executor, &retire)?;
     Ok((
         BookUpdate {
             removed,
@@ -838,9 +932,13 @@ pub fn finish_discarded_settlement_tx(
         (&stopped_ids, OrderStatus::Stopped),
     ] {
         if !ids.is_empty() {
-            diesel::update(orders::table.filter(orders::note_id.eq_any(ids)))
+            let changed = diesel::update(orders::table.filter(orders::note_id.eq_any(ids)))
                 .set(orders::status.eq(status.as_str()))
                 .execute(conn)?;
+            if status == OrderStatus::OnchainNullified {
+                // Spent elsewhere while in our settlement.
+                crate::spend_watch::count_spent(SpendSource::Executor, changed);
+            }
         }
     }
     let report_inputs: Vec<_> = inputs
@@ -950,13 +1048,14 @@ pub fn confirm_settlement_tx(
         .map(|child| child.id().to_bytes().to_vec())
         .collect();
     if !consumed_child_ids.is_empty() {
-        diesel::update(
+        let changed = diesel::update(
             orders::table
                 .filter(orders::note_id.eq_any(&consumed_child_ids))
                 .filter(orders::status.eq(OrderStatus::Active.as_str())),
         )
         .set(orders::status.eq(OrderStatus::OnchainNullified.as_str()))
         .execute(conn)?;
+        crate::spend_watch::count_spent(SpendSource::Executor, changed);
         removed.extend(
             children
                 .iter()
@@ -1591,7 +1690,7 @@ mod tests {
             conn.batch_execute(&format!("SET search_path TO {schema}"))?;
             barrier.wait();
             conn.transaction::<_, DbError, _>(|conn| {
-                mark_orders_onchain_nullified_tx(conn, &[parent_id])
+                mark_orders_onchain_nullified_tx(conn, SpendSource::Ingest, &[parent_id])
             })
             .map_err(Into::into)
         });

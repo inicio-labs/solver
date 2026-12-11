@@ -43,7 +43,7 @@ jobs:
         run: |
           rustfmt --check --edition 2021 --config skip_children=true \
             crates/solver/src/db/postgres_*.rs crates/solver/src/db/maker_db.rs crates/solver/src/db/maker_db/self_trade.rs \
-            crates/solver/src/db/{mod,live_at_accept_tests,stp_tests,wallet_order_tests}.rs \
+            crates/solver/src/db/{mod,live_at_accept_tests,spend_watch_tests,stp_tests,wallet_order_tests}.rs \
             crates/solver/src/maker.rs crates/solver/src/types.rs \
             crates/solver/src/admin/admin.rs crates/solver/src/config.rs \
             crates/solver/src/executor/{executor,leftover_tests,metrics,mod,refusal}.rs crates/solver/src/ingest/{ingest,error,mod}.rs \
@@ -59,7 +59,7 @@ jobs:
             crates/solver/src/pipeline.rs crates/solver/src/price_api.rs crates/solver/src/swap_eta.rs \
             crates/solver/src/book_feed.rs crates/solver/src/book_feed/tests.rs \
             crates/solver/src/quote_feed/*.rs crates/solver/src/quote_feed/*/tests.rs \
-            crates/solver/src/price_api/tests.rs crates/solver/src/start.rs \
+            crates/solver/src/price_api/tests.rs crates/solver/src/start.rs crates/solver/src/spend_watch.rs \
             crates/solver/tests/common/{mod,maker,node_like}.rs crates/solver/tests/local_node_018.rs \
             crates/solver/tests/integration_{already_consumed,bounded_price,bounded_price_scenarios,maker_gateway,partial_fill,post_commit_kill,startup_failure,three_user_direct,unpriced_direct,wallet_orders}.rs \
             crates/e2e/src/{artifacts,provision,run}.rs src/main.rs crates/solver/build.rs \

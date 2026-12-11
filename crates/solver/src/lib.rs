@@ -16,6 +16,7 @@ pub mod price;
 pub mod price_api;
 pub mod quote_feed;
 pub mod router;
+pub mod spend_watch;
 pub mod swap_eta;
 pub mod types;
 pub mod wallet_order;

@@ -687,7 +687,11 @@ fn a_new_order_cancels_older_crossing_orders_in_every_open_state() -> Result<()>
     stp_round(conn, &[sub(alpha, 5, &retired)], true)?;
     postgres_test::reserve(conn, 8, &[&retired], 40)?;
     conn.transaction::<_, DbError, _>(|conn| {
-        mark_orders_onchain_nullified_tx(conn, &[id(&retired)])
+        mark_orders_onchain_nullified_tx(
+            conn,
+            crate::spend_watch::SpendSource::Ingest,
+            &[id(&retired)],
+        )
     })?;
     // Filled on the confirmed path: not open, so never cancelled.
     stp_round(conn, &[sub(alpha, 6, &filled)], false)?;
@@ -1581,7 +1585,11 @@ fn the_crossed_pairs_count_finds_each_crossed_open_pair() -> Result<()> {
     submit(conn, beta, 1, &retired, true)?;
     postgres_test::reserve(conn, 9, &[&retired], 40)?;
     conn.transaction::<_, DbError, _>(|conn| {
-        mark_orders_onchain_nullified_tx(conn, &[id(&retired)])
+        mark_orders_onchain_nullified_tx(
+            conn,
+            crate::spend_watch::SpendSource::Ingest,
+            &[id(&retired)],
+        )
     })?;
     submit(conn, beta, 2, &bid(4, 101), true)?;
     assert_eq!(maker_db::crossed_open_pairs_tx(conn)?, 2);

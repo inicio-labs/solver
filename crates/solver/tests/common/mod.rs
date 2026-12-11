@@ -392,6 +392,7 @@ pub fn engine_config() -> solver::config::EngineConfig {
         obs_port: 0,
         readiness_freshness_secs: 60,
         verify_interval_ms: 5_000,
+        spend_watch_interval_ms: 200,
         // Any free port: a fixed one fails startup when something else holds it.
         price_query_port: 0,
         price_query_bind: "127.0.0.1".to_string(),

@@ -30,9 +30,17 @@ boot: every open order ───┘     (unbounded channel)        │
 - **One round** every `engine.spend_watch_interval_ms` (default 1 s): read the
   chain tip once; if there is a new block, ask the node (`SyncNullifiers`, by
   16-bit prefix) for spends of watched notes from the block after the last one
-  checked, and of up to 1,000 new notes from genesis, both up to that tip.
-  Only an exact nullifier match counts. A tip behind the last block checked
-  skips the round.
+  checked, and of up to 1,000 new notes from the block they landed in, both
+  up to that tip. Only an exact nullifier match counts. A tip behind the last
+  block checked skips the round.
+- **Where a new note starts.** A note cannot be spent before it lands, so its
+  first check starts at the block it landed in. The watcher asks the node
+  (`GetNotesById`, one call per batch; private notes come back with their
+  inclusion block too). A note the node does not know is not in a block yet:
+  it starts 100 blocks before the tip, for a replica behind. No start is later
+  than that. A batch is read in one scan from its earliest start, so the
+  first check reads as far back as the batch's oldest note, never the whole
+  chain. After that first check the note joins the others.
 - **Overlap.** The client's pager stops at the node's own tip without saying
   so, so a replica behind the tip it reported would cut a scan short. Each
   scan of watched notes re-reads 100 blocks before the last one checked, and
@@ -52,8 +60,8 @@ boot: every open order ───┘     (unbounded channel)        │
 
 - **Node error:** counted (`solver_spend_watch_node_errors_total`) and logged
   at `warn`; the next round repeats the same checks. Nothing is lost. The two
-  scans are committed on their own: new notes that keep failing (for example
-  a scan from genesis over too many pages) never stop the checks of watched
+  scans are committed on their own: new notes that keep failing (their
+  lookup, or a scan over too many pages) never stop the checks of watched
   ones.
 - **Short database error:** the spends found are kept and written first next
   round, before any new check.
@@ -73,9 +81,10 @@ boot: every open order ───┘     (unbounded channel)        │
 
 ## Limits
 
-- A note created and spent in the same block is still found: a new note is
-  checked from genesis. Our own remainders are also checked once when their
-  settlement is confirmed, before they enter the book.
+- A note created and spent in the same block is erased: the block keeps no
+  nullifier for it, so no scan finds that spend. Our own remainders are
+  checked once when their settlement is confirmed, before they enter the
+  book; a maker order whose note never lands is closed by the cap.
 - Other spend checks stay where they decide something the watcher cannot:
   ingest drops a public order spent in the same sync that found it, the
   startup check closes orders spent while the solver was down before the book

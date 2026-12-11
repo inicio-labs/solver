@@ -8,7 +8,8 @@
 //! Each round it reads the chain tip once. When a new block is there, it asks
 //! the node which watched nullifiers were spent: notes it watched before from
 //! the block after the last one it checked (a few blocks of overlap), new
-//! notes from genesis, both up to that tip. A spent note's order is marked
+//! notes from the block they landed in (asked from the node by note ID), both
+//! up to that tip. A spent note's order is marked
 //! spent through `write_book`, the same write and maker report as every other
 //! spend path, only when the order is active, stopped or waiting: an order in
 //! a settlement belongs to the executor, which confirms it by our transaction
@@ -49,9 +50,9 @@ const OVERLAP_BLOCKS: u32 = 100;
 /// behind, or a page the node got wrong.
 const DEEP_OVERLAP_BLOCKS: u32 = 1_000;
 const DEEP_EVERY_SCANS: u32 = 300;
-/// New notes one round checks from genesis, at most. Bounds one scan's pages
-/// (the client gives up after 1,000 pages per prefix chunk) when boot or a
-/// burst sends many at once; the rest wait for the next rounds.
+/// New notes one round checks, at most. Bounds one scan's pages (the client
+/// gives up after 1,000 pages per prefix chunk) when boot or a burst sends
+/// many at once; the rest wait for the next rounds.
 const FRESH_PER_ROUND: usize = 1_000;
 
 /// Notes to watch: each order's note ID and nullifier, computed from the same
@@ -120,6 +121,10 @@ pub(crate) trait SpendChain: Send + Sync {
         from: BlockNumber,
         to: BlockNumber,
     ) -> Result<Vec<NullifierUpdate>, RpcError>;
+
+    /// The block each of `notes` landed in; a note not in a block yet is
+    /// left out.
+    async fn landed(&self, notes: &[NoteId]) -> Result<HashMap<NoteId, BlockNumber>, RpcError>;
 }
 
 #[async_trait]
@@ -139,6 +144,18 @@ impl SpendChain for Arc<dyn NodeRpcClient> {
         // through the block range.
         self.sync_nullifiers(prefixes, from, to).await
     }
+
+    async fn landed(&self, notes: &[NoteId]) -> Result<HashMap<NoteId, BlockNumber>, RpcError> {
+        // Private notes come back too, without their details: the inclusion
+        // proof is all this needs. The client splits the IDs by the node's
+        // limit.
+        Ok(self
+            .get_notes_by_id(notes)
+            .await?
+            .into_iter()
+            .map(|note| (note.id(), note.inclusion_proof().location().block_num()))
+            .collect())
+    }
 }
 
 /// The watcher's memory: what it watches and how far it has checked.
@@ -146,7 +163,8 @@ impl SpendChain for Arc<dyn NodeRpcClient> {
 pub(crate) struct Watcher {
     /// Notes checked at least once, up to `checked_to`.
     watched: HashMap<Nullifier, NoteId>,
-    /// Notes not checked yet: their first check reads from genesis.
+    /// Notes not checked yet: their first check reads from the block they
+    /// landed in.
     fresh: HashMap<Nullifier, NoteId>,
     /// The last block every note in `watched` was checked to.
     checked_to: Option<BlockNumber>,
@@ -182,7 +200,7 @@ impl Watcher {
 
     /// One round: read the tip once, then check watched notes from the last
     /// block checked (less the overlap), then up to [`FRESH_PER_ROUND`] new
-    /// notes from genesis, both up to that tip. Each scan is committed on its
+    /// notes from the block each landed in, both up to that tip. Each scan is committed on its
     /// own: a failing scan of new notes never stops the checks of watched
     /// ones. A failure of the tip read or of the watched scan leaves
     /// everything as it was, so the next round repeats the checks. A tip below
@@ -228,12 +246,8 @@ impl Watcher {
                     .filter_map(|key| self.fresh.remove_entry(&key))
                     .collect()
             };
-            match chain
-                .spends(&prefixes(&batch), BlockNumber::GENESIS, tip)
-                .await
-            {
-                Ok(found) => {
-                    let hits: HashSet<Nullifier> = matching(&found, &batch).into_iter().collect();
+            match self.check_fresh(chain, &batch, tip).await {
+                Ok(hits) => {
                     for (nullifier, note_id) in batch {
                         if hits.contains(&nullifier) {
                             spent.push(note_id);
@@ -255,6 +269,36 @@ impl Watcher {
             spent,
             fresh_failed,
         })
+    }
+
+    /// The first check of a batch of new notes: where each landed, then one
+    /// scan from the earliest of those blocks to `tip`. A note cannot be
+    /// spent before it lands, so nothing earlier needs reading. A note the
+    /// node does not know is not in a block up to `tip` (or a little before,
+    /// on a replica behind): it starts at `tip` less the overlap. No start is
+    /// later than that, whatever the node says. Returns the nullifiers spent.
+    async fn check_fresh(
+        &self,
+        chain: &dyn SpendChain,
+        batch: &HashMap<Nullifier, NoteId>,
+        tip: BlockNumber,
+    ) -> Result<HashSet<Nullifier>, RpcError> {
+        let ids: Vec<NoteId> = batch.values().copied().collect();
+        let landed = chain.landed(&ids).await?;
+        let latest = tip.as_u32().saturating_sub(OVERLAP_BLOCKS);
+        let from = ids
+            .iter()
+            .map(|id| {
+                landed
+                    .get(id)
+                    .map_or(latest, |block| block.as_u32().min(latest))
+            })
+            .min()
+            .unwrap_or(latest);
+        let found = chain
+            .spends(&prefixes(batch), BlockNumber::from(from), tip)
+            .await?;
+        Ok(matching(&found, batch).into_iter().collect())
     }
 }
 
@@ -525,7 +569,10 @@ mod tests {
         spends: Mutex<Vec<(Nullifier, u32)>>,
         queries: Mutex<Vec<(Vec<u16>, u32, u32)>>,
         fail: Mutex<bool>,
-        fail_from_genesis: Mutex<bool>,
+        /// Blocks notes landed in; a note not here is not in a block.
+        landed: Mutex<HashMap<NoteId, u32>>,
+        lookups: Mutex<Vec<usize>>,
+        fail_lookup: Mutex<bool>,
     }
 
     impl Chain {
@@ -537,6 +584,9 @@ mod tests {
         }
         fn queries(&self) -> Vec<(Vec<u16>, u32, u32)> {
             std::mem::take(&mut *self.queries.lock().unwrap())
+        }
+        fn land(&self, note: NoteId, block: u32) {
+            self.landed.lock().unwrap().insert(note, block);
         }
     }
 
@@ -558,9 +608,6 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((prefixes.to_vec(), from.as_u32(), to.as_u32()));
-            if from == BlockNumber::GENESIS && *self.fail_from_genesis.lock().unwrap() {
-                return Err(RpcError::ExpectedDataMissing("scripted".into()));
-            }
             Ok(self
                 .spends
                 .lock()
@@ -574,6 +621,17 @@ mod tests {
                     nullifier: *nullifier,
                     block_num: BlockNumber::from(*block),
                 })
+                .collect())
+        }
+        async fn landed(&self, notes: &[NoteId]) -> Result<HashMap<NoteId, BlockNumber>, RpcError> {
+            self.lookups.lock().unwrap().push(notes.len());
+            if *self.fail_lookup.lock().unwrap() {
+                return Err(RpcError::ExpectedDataMissing("scripted".into()));
+            }
+            let landed = self.landed.lock().unwrap();
+            Ok(notes
+                .iter()
+                .filter_map(|id| landed.get(id).map(|block| (*id, BlockNumber::from(*block))))
                 .collect())
         }
     }
@@ -602,11 +660,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn new_notes_are_checked_from_genesis_and_old_ones_from_the_last_block() {
+    async fn new_notes_are_checked_from_where_they_landed_and_old_ones_from_the_last_block() {
         let chain = Chain::default();
         let mut watcher = Watcher::default();
         let (a_id, a) = watch(1);
         watcher.add(vec![(a_id, a)]);
+        chain.land(a_id, 120);
         chain.at(500);
         let round = watcher.check(&chain).await.unwrap();
         assert_eq!(
@@ -616,19 +675,20 @@ mod tests {
                 ..Round::default()
             }
         );
-        assert_eq!(chain.queries(), vec![(vec![a.prefix()], 0, 500)]);
+        assert_eq!(chain.queries(), vec![(vec![a.prefix()], 120, 500)]);
 
         // A new block: the old note from the block after 500 (less the
-        // overlap), a new one from genesis.
+        // overlap), a new one from where it landed.
         let (b_id, b) = watch(2);
         watcher.add(vec![(b_id, b)]);
+        chain.land(b_id, 20);
         chain.at(503);
         chain.spend(b, 20);
         let round = watcher.check(&chain).await.unwrap();
         assert_eq!(round.spent, vec![b_id]);
         assert_eq!(
             chain.queries(),
-            vec![(vec![a.prefix()], 401, 503), (vec![b.prefix()], 0, 503)]
+            vec![(vec![a.prefix()], 401, 503), (vec![b.prefix()], 20, 503)]
         );
         assert_eq!(watcher.watched(), 1);
 
@@ -691,7 +751,7 @@ mod tests {
         assert_eq!(watcher.check(&chain).await.unwrap().spent, vec![a_id]);
         assert_eq!(
             chain.queries(),
-            vec![(vec![a.prefix()], 201, 301), (vec![b.prefix()], 0, 301)]
+            vec![(vec![a.prefix()], 201, 301), (vec![b.prefix()], 201, 301)]
         );
     }
 
@@ -734,11 +794,12 @@ mod tests {
         watcher.add(vec![(a_id, a)]);
         chain.at(500);
         watcher.check(&chain).await.unwrap();
-        // A new note whose scan from genesis keeps failing, and a watched
-        // note spent meanwhile.
+        // A new note whose first check keeps failing, and a watched note
+        // spent meanwhile.
         let (b_id, b) = watch(2);
         watcher.add(vec![(b_id, b)]);
-        *chain.fail_from_genesis.lock().unwrap() = true;
+        chain.land(b_id, 5);
+        *chain.fail_lookup.lock().unwrap() = true;
         chain.at(502);
         chain.spend(a, 502);
         let round = watcher.check(&chain).await.unwrap();
@@ -749,12 +810,60 @@ mod tests {
         chain.queries();
         chain.at(503);
         assert!(watcher.check(&chain).await.unwrap().fresh_failed.is_some());
-        // Healthy again: the new note is checked from genesis.
-        *chain.fail_from_genesis.lock().unwrap() = false;
+        // Healthy again: the new note is checked from where it landed.
+        *chain.fail_lookup.lock().unwrap() = false;
         chain.spend(b, 5);
         chain.at(504);
         assert_eq!(watcher.check(&chain).await.unwrap().spent, vec![b_id]);
         assert_eq!(watcher.watched(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_batch_of_new_notes_is_read_from_the_earliest_landing_with_one_lookup() {
+        let chain = Chain::default();
+        let mut watcher = Watcher::default();
+        let (a_id, a) = watch(1);
+        let (b_id, b) = watch(2);
+        let (c_id, c) = watch(3);
+        chain.land(a_id, 400);
+        chain.land(b_id, 50);
+        // c is not in a block yet.
+        watcher.add(vec![(a_id, a), (b_id, b), (c_id, c)]);
+        chain.at(500);
+        chain.spend(b, 60);
+        assert_eq!(watcher.check(&chain).await.unwrap().spent, vec![b_id]);
+        assert_eq!(*chain.lookups.lock().unwrap(), vec![3]);
+        let queries = chain.queries();
+        assert_eq!(queries.len(), 1);
+        assert_eq!((queries[0].1, queries[0].2), (50, 500));
+    }
+
+    #[tokio::test]
+    async fn a_note_the_node_does_not_know_starts_a_little_before_the_tip() {
+        let chain = Chain::default();
+        let mut watcher = Watcher::default();
+        // The note landed at 995 and was spent at 997, but the lookup was
+        // answered by a replica that has not seen it: the overlap still
+        // covers both.
+        let (a_id, a) = watch(1);
+        watcher.add(vec![(a_id, a)]);
+        chain.at(1_000);
+        chain.spend(a, 997);
+        assert_eq!(watcher.check(&chain).await.unwrap().spent, vec![a_id]);
+        assert_eq!(chain.queries(), vec![(vec![a.prefix()], 900, 1_000)]);
+    }
+
+    #[tokio::test]
+    async fn no_start_is_later_than_the_tip_less_the_overlap() {
+        let chain = Chain::default();
+        let mut watcher = Watcher::default();
+        // The node read for the lookup is ahead of the tip read this round.
+        let (a_id, a) = watch(1);
+        watcher.add(vec![(a_id, a)]);
+        chain.land(a_id, 1_010);
+        chain.at(1_000);
+        watcher.check(&chain).await.unwrap();
+        assert_eq!(chain.queries(), vec![(vec![a.prefix()], 900, 1_000)]);
     }
 
     #[tokio::test]

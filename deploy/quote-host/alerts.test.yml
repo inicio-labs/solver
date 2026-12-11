@@ -113,8 +113,6 @@ tests:
     input_series:
       - series: 'quote_order_link_linked{job="quote-api",instance="q1:9100"}'
         values: '1x4 0x8'
-      - series: 'solver_executor_unmatched_spends_dropped_total{job="solver",instance="s1"}'
-        values: '0x20 1x300'
     alert_rule_test:
       - eval_time: 1m
         alertname: QuoteHostOrderLinkDown
@@ -125,16 +123,3 @@ tests:
           - exp_labels: {severity: page, job: quote-api}
             exp_annotations:
               summary: "no quote host slot has the solver's order link; wallet orders answer 503"
-      - eval_time: 4m
-        alertname: SolverUnmatchedSpendsDropped
-        exp_alerts: []
-      - eval_time: 6m
-        alertname: SolverUnmatchedSpendsDropped
-        exp_alerts:
-          - exp_labels: {severity: warn, job: solver, instance: s1}
-            exp_annotations:
-              summary: "solver s1: a spend of a note in the executor's store was given up without its order row"
-      # An hour after the one drop, it is quiet again.
-      - eval_time: 70m
-        alertname: SolverUnmatchedSpendsDropped
-        exp_alerts: []

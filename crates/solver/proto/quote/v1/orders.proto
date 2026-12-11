@@ -52,7 +52,8 @@ message NoteAnswer {
     RETRY_REASON_UNSPECIFIED = 0;
     // The node has no block holding the note yet.
     RETRY_REASON_NOT_IN_BLOCK = 1;
-    // The note is in a block the solver has not synced yet.
+    // The note is in a block the solver has not synced yet. Older solvers
+    // only: the door no longer waits for a sync.
     RETRY_REASON_BEHIND = 2;
     // The solver does not clear this pair (now).
     RETRY_REASON_PAIR_NOT_TRADED = 3;

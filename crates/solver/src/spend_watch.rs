@@ -503,8 +503,6 @@ pub enum SpendSource {
     Watcher,
     /// Ingest's chain sync.
     Ingest,
-    /// The maker gateway's note watcher.
-    MakerWatcher,
     /// The executor: its own sync, or its checks while confirming or
     /// releasing a settlement.
     Executor,
@@ -516,10 +514,9 @@ pub enum SpendSource {
 const SOURCES: usize = SpendSource::ALL.len();
 
 impl SpendSource {
-    const ALL: [SpendSource; 5] = [
+    const ALL: [SpendSource; 4] = [
         SpendSource::Watcher,
         SpendSource::Ingest,
-        SpendSource::MakerWatcher,
         SpendSource::Executor,
         SpendSource::Startup,
     ];
@@ -528,7 +525,6 @@ impl SpendSource {
         match self {
             SpendSource::Watcher => "watcher",
             SpendSource::Ingest => "ingest",
-            SpendSource::MakerWatcher => "maker_watcher",
             SpendSource::Executor => "executor",
             SpendSource::Startup => "startup",
         }

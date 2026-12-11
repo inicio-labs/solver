@@ -4,8 +4,6 @@
 
 mod error;
 mod executor;
-#[cfg(test)]
-mod leftover_tests;
 pub(crate) mod metrics;
 mod refusal;
 pub use error::{BatchError, ExecResult, ExecutorError};

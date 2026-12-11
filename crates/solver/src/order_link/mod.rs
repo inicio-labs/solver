@@ -77,7 +77,6 @@ pub(crate) fn answer_to_wire(number: u64, answer: &DoorAnswer) -> proto::NoteAns
             wire.reason = code.to_owned();
             wire.set_retry_reason(match reason {
                 Retry::NotInBlock => RetryReason::NotInBlock,
-                Retry::Behind => RetryReason::Behind,
                 Retry::PairNotTraded => RetryReason::PairNotTraded,
                 Retry::Unavailable => RetryReason::Unavailable,
                 Retry::Busy => RetryReason::Busy,

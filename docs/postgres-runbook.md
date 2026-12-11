@@ -254,9 +254,11 @@ of pages and should not grow day over day; `orders_pkey` and
 four settings to the server defaults; any other per-table setting stays.
 
 Active-book hydration reads only the partial index on active orders, and the
-maker watcher reads only `orders_live_status_idx` (Active and Stopped maker
-orders), so query speed does not degrade with history; storage and backup size
-do (roughly 800 bytes per order). A retention policy for retired orders needs its own
+spend watch reads the database only once, at start, so query speed does not
+degrade with history. `orders_live_status_idx` (Active and Stopped orders)
+was the maker watcher's spend read, which the spend watch replaced; nothing
+reads it now and a later migration can drop it. Storage and backup size
+grow (roughly 800 bytes per order). A retention policy for retired orders needs its own
 design, because startup recovery uses stored note IDs to recognise notes it
 has already ingested.
 

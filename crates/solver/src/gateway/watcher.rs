@@ -3,8 +3,9 @@
 //! order is live and which maker events have been committed.
 //!
 //! A round can be repeated after any failure. The SDK store may advance before
-//! the PostgreSQL write; pending and live rows are reconciled against the SDK
-//! on every round, so a restart or failed write does not lose a transition.
+//! the PostgreSQL write; pending rows are reconciled against the SDK on every
+//! round, so a restart or failed write does not lose a transition. Spends of
+//! orders that have a row are the spend watch's (`crate::spend_watch`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,15 +21,14 @@ use miden_client::store::{InputNoteRecord, NoteFilter};
 use miden_client::sync::{NoteUpdateAction, OnNoteReceived, StateSync, StateSyncInput};
 use miden_client::{Client, ClientError};
 use miden_protocol::block::BlockNumber;
-use miden_protocol::crypto::utils::{Deserializable, Serializable};
 use miden_protocol::note::{Note, NoteId};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::db::maker_db;
-use crate::db::{postgres_db, DbPool};
+use crate::db::DbPool;
 use crate::ingest::{ChainError, ChainResult};
-use crate::types::{now_millis, now_unix, BookUpdate, OrderId};
+use crate::types::{now_millis, now_unix, BookUpdate};
 
 // Published after each successful round, for `/metrics`. `READ_UNIX_MS` is
 // set when the watcher starts, so a watcher that never completes a round
@@ -602,12 +602,9 @@ pub struct Watcher<T> {
     pool: DbPool,
     tracker: T,
     book_tx: mpsc::Sender<BookUpdate>,
-    // PostgreSQL supplies the authoritative set; this cache avoids decoding
-    // every unchanged live note on every round. It is rebuilt after restart.
-    watched: HashMap<Vec<u8>, Note>,
     height: SyncedHeight,
     cap: UnconfirmedCap,
-    /// Watched notes the last round could not read; `/metrics` shows it.
+    /// Pending notes the last round could not read; `/metrics` shows it.
     unobserved: usize,
 }
 
@@ -617,7 +614,6 @@ impl<T: MakerTracker> Watcher<T> {
             pool,
             tracker,
             book_tx,
-            watched: HashMap::new(),
             height: SyncedHeight::default(),
             cap: UnconfirmedCap::default(),
             unobserved: 0,
@@ -644,25 +640,11 @@ impl<T: MakerTracker> Watcher<T> {
     pub async fn round(&mut self) -> Result<(), WatchError> {
         // Oldest first: activations take their FIFO slots in this order.
         let pending = self.pool.read(maker_db::pending_submissions_tx).await?;
-        let watched_ids = self.pool.read(maker_db::watched_maker_orders_tx).await?;
-        let wanted: HashSet<_> = watched_ids.iter().cloned().collect();
-        let new_ids: Vec<_> = watched_ids
-            .into_iter()
-            .filter(|id| !self.watched.contains_key(id))
-            .collect();
-        let new_notes = self
-            .pool
-            .read(move |conn| maker_db::order_notes_tx(conn, &new_ids))
-            .await?;
-        self.watched.retain(|id, _| wanted.contains(id));
-        for note in new_notes {
-            self.watched.insert(note.id().to_bytes().to_vec(), note);
-        }
-
+        // Spends of orders with a row are the spend watch's
+        // (`crate::spend_watch`); this round decides pending notes only.
         let notes: BTreeMap<NoteId, Note> = pending
             .iter()
             .map(|submission| (submission.note.id(), submission.note.clone()))
-            .chain(self.watched.values().map(|note| (note.id(), note.clone())))
             .collect();
         let observations = self
             .tracker
@@ -671,7 +653,6 @@ impl<T: MakerTracker> Watcher<T> {
         let unobserved = pending
             .iter()
             .map(|submission| &submission.note)
-            .chain(self.watched.values())
             .filter(|note| !observations.contains_key(&note.id()))
             .count();
         self.unobserved = unobserved;
@@ -739,53 +720,21 @@ impl<T: MakerTracker> Watcher<T> {
                 NoteObservation::Pending => {}
             }
         }
-        let spent_ids: Vec<Vec<u8>> = self
-            .watched
-            .iter()
-            .filter(|(_, note)| observations.get(&note.id()) == Some(&NoteObservation::Consumed))
-            .map(|(id, _)| id.clone())
-            .collect();
-
-        if !activations.is_empty()
-            || !rejections.is_empty()
-            || !capped.is_empty()
-            || !spent_ids.is_empty()
-        {
-            let removed = spent_ids
-                .iter()
-                .map(|id| Ok(OrderId::read_from_bytes(id)?))
-                .collect::<Result<Vec<_>, crate::db::DbError>>()?;
-            let writes = (
-                activations.clone(),
-                rejections.clone(),
-                capped.clone(),
-                spent_ids.clone(),
-            );
+        if !activations.is_empty() || !rejections.is_empty() || !capped.is_empty() {
+            let writes = (activations.clone(), rejections.clone(), capped.clone());
             let done = self
                 .pool
                 .write_book_with(&self.book_tx, move |conn| {
-                    let (activations, rejections, capped, spent_ids) = writes;
-                    maker_db::prelock_watcher_tx(
-                        conn,
-                        &activations,
-                        &rejections,
-                        &capped,
-                        &spent_ids,
-                    )?;
+                    let (activations, rejections, capped) = writes;
+                    maker_db::prelock_watcher_tx(conn, &activations, &rejections, &capped)?;
                     let rejected = maker_db::reject_tx(conn, &rejections)?;
                     let (stopped, cap_cancels) = maker_db::close_unconfirmed_tx(
                         conn,
                         &capped,
                         maker_db::Close::NoteNotReceived,
                     )?;
-                    postgres_db::mark_orders_onchain_nullified_tx(
-                        conn,
-                        crate::spend_watch::SpendSource::MakerWatcher,
-                        &spent_ids,
-                    )?;
                     let mut activated = maker_db::activate_tx(conn, &activations, now_unix())?;
                     let mut update = std::mem::take(&mut activated.update);
-                    update.removed.extend(removed);
                     update.removed.extend(rejected);
                     update.removed.extend(stopped);
                     let done = maker_db::WatcherWrites {
@@ -817,12 +766,8 @@ impl<T: MakerTracker> Watcher<T> {
                 activated = activations.len(),
                 rejected = rejections.len(),
                 capped = done.cap_cancels.len(),
-                spent = spent_ids.len(),
                 "maker notes verified"
             );
-        }
-        for id in spent_ids {
-            self.watched.remove(&id);
         }
         self.publish_gauges().await;
         Ok(())
@@ -883,6 +828,7 @@ pub async fn run_watcher<T: MakerTracker>(
 mod tests {
     use super::*;
     use crate::db::maker_db::read_events_tx;
+    use crate::db::postgres_db;
     use crate::db::postgres_models::NewOrderRow;
     use crate::db::postgres_test::TestDb;
     use crate::gateway::proto;
@@ -891,6 +837,7 @@ mod tests {
     use miden_client::testing::mock::MockRpcApi;
     use miden_client_sqlite_store::ClientBuilderSqliteExt;
     use miden_protocol::asset::{AssetAmount, FungibleAsset};
+    use miden_protocol::crypto::utils::Serializable;
     use miden_protocol::note::{Note, NoteType, Nullifier};
     use miden_protocol::testing::account_id::{
         ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET, ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET_1,
@@ -1599,30 +1546,23 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires SOLVER_TEST_DATABASE_URL"]
-    async fn a_live_order_spent_elsewhere_is_retired_and_reported() {
+    async fn a_live_order_spent_elsewhere_is_left_to_the_spend_watch() {
         let mut f = fixture().await;
         let order = note(1, NoteType::Private);
         f.submit(1, &order).await;
         f.chain.commit(&order, 2);
         f.watcher.round().await.unwrap();
         f.book.try_recv().unwrap();
-        // Next round starts watching it; then the maker reclaims it.
-        f.watcher.round().await.unwrap();
+        // The maker reclaims it once it is live: that spend is the spend
+        // watch's (`crate::spend_watch`), so this watcher writes nothing.
+        let events = f.statuses().await.len();
         f.chain.spend(&order, 6);
         f.watcher.round().await.unwrap();
+        f.watcher.round().await.unwrap();
 
-        let update = f.book.try_recv().unwrap();
-        assert_eq!(update.removed, [order.id()]);
-        assert_eq!(f.status(&order).await, "onchain_nullified");
-        let statuses = f.statuses().await;
-        assert_eq!(
-            statuses.last().unwrap(),
-            &(
-                id(&order),
-                proto::OrderState::Unavailable,
-                "note spent outside this solver".to_string()
-            )
-        );
+        assert!(f.book.try_recv().is_err());
+        assert_eq!(f.status(&order).await, "active");
+        assert_eq!(f.statuses().await.len(), events);
     }
 
     #[tokio::test]
@@ -1827,18 +1767,6 @@ mod tests {
         assert_eq!(sent, [waiting.id()]);
         assert_eq!(f.status(&waiting).await, "active");
         assert_eq!(f.statuses().await.len(), 2, "LIVE only at accept");
-        // Activated: now watched like any live maker order.
-        f.chain.spend(&active, 3);
-        f.watcher.round().await.unwrap();
-        assert_eq!(f.status(&active).await, "onchain_nullified");
-        assert_eq!(
-            f.statuses().await.last().unwrap(),
-            &(
-                id(&active),
-                proto::OrderState::Unavailable,
-                "note spent outside this solver".to_owned()
-            )
-        );
     }
 
     /// The watcher publishes its block for intake, fresh only while recent.

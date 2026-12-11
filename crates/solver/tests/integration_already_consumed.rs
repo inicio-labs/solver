@@ -8,9 +8,9 @@
 //!      the solver never attempts to settle it — removing all races.
 //!   2. `dave` (a non-solver account on the user client) fully fills/consumes
 //!      that PSWAP via `build_pswap_consume`, putting its nullifier on-chain.
-//!   3. The solver's keyless ingest client detects the external consumption on
-//!      a later `sync_state` (`SyncSummary.consumed_notes` → `consumed_tx` →
-//!      matcher `remove_order`; `ingest_once` marks the DB row terminal).
+//!   3. The spend watch sees the nullifier and closes the order (DB row
+//!      terminal, matcher `remove_order`); ingest's own sync may see it too,
+//!      and whichever writes first closes the row.
 //!
 //! Asserts: the order ends `onchain_nullified` in the solver DB, the solver
 //! never settled it (its vault stays empty — no double-consume), the external

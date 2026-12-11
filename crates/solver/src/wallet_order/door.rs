@@ -1,5 +1,6 @@
 //! The wallet order door on the solver side: what ingest does with one
-//! wallet order between two syncs.
+//! wallet order, served between two of its syncs with its client. A node
+//! lookup and a save; the spend watch follows the order from there.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -11,7 +12,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::check::{check_structure, pair_traded};
 use crate::db::{self, DbPool};
-use crate::ingest::{Admission, MidenClient};
+use crate::ingest::{MidenClient, NoteState};
 use crate::types::{BookUpdate, OrderStatus, TokenId};
 
 /// One wallet order handed to ingest. `deadline` is when the sender stops
@@ -29,8 +30,6 @@ pub struct DoorRequest {
 pub enum Retry {
     /// The node has no block holding the note yet.
     NotInBlock,
-    /// The note is in a block ingest has not synced yet.
-    Behind,
     /// The pair is not one the solver clears (now).
     PairNotTraded,
     /// The solver could not finish the request (node or database trouble).
@@ -67,8 +66,7 @@ pub struct Door {
 /// Requests handled between two syncs at most: the sync deadline always wins.
 pub const MAX_PER_GAP: usize = 8;
 
-/// Handle one wallet order on ingest's thread. `next_sync` is when ingest
-/// syncs next, for the "behind" retry hint.
+/// Handle one wallet order, on ingest's thread with ingest's client.
 pub async fn handle(
     client: &mut dyn MidenClient,
     pool: &DbPool,
@@ -76,7 +74,6 @@ pub async fn handle(
     solver_id: AccountId,
     traded: &HashSet<(TokenId, TokenId)>,
     bytes: &[u8],
-    until_next_sync: Duration,
 ) -> DoorAnswer {
     let checked = match check_structure(bytes, solver_id) {
         Ok(checked) => checked,
@@ -99,23 +96,22 @@ pub async fn handle(
             return retry(Retry::Unavailable, Duration::from_secs(2));
         }
     }
-    let admitted = match client
-        .admit_committed(std::slice::from_ref(&checked.note), true)
+    // One lookup, nothing stored: the spend watch follows the order once
+    // it is saved.
+    let states = match client
+        .note_states(std::slice::from_ref(&checked.note))
         .await
     {
-        Ok(admitted) => admitted,
+        Ok(states) => states,
         Err(error) => {
-            tracing::warn!(%id, %error, "wallet order: node lookup or import failed");
+            tracing::warn!(%id, %error, "wallet order: node lookup failed");
             return retry(Retry::Unavailable, Duration::from_secs(2));
         }
     };
-    match admitted.get(&id) {
-        Some(Admission::Unspent) => {}
-        Some(Admission::Spent) => return DoorAnswer::Done(id),
-        Some(Admission::Behind) => {
-            return retry(Retry::Behind, until_next_sync.max(Duration::from_secs(1)))
-        }
-        Some(Admission::NotInBlock) | None => {
+    match states.get(&id) {
+        Some(NoteState::Unspent) => {}
+        Some(NoteState::Spent) => return DoorAnswer::Done(id),
+        Some(NoteState::NotInBlock) | None => {
             return retry(Retry::NotInBlock, Duration::from_secs(2))
         }
     }
@@ -126,8 +122,7 @@ pub async fn handle(
         })
         .await;
     if let Err(error) = saved {
-        // The note stays in ingest's store; a restart's recovery turns it
-        // into an order. Until then the wallet retries.
+        // The wallet retries.
         tracing::warn!(%id, %error, "wallet order: saving it failed");
         return retry(Retry::Unavailable, Duration::from_secs(2));
     }

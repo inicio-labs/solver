@@ -9,7 +9,6 @@ use diesel::connection::SimpleConnection;
 use diesel::pg::PgConnection;
 use diesel::prelude::*;
 use miden_protocol::block::BlockNumber;
-use miden_protocol::crypto::utils::Serializable;
 use miden_protocol::note::Note;
 
 use super::maker_db::{self, AcceptFallback, AcceptGate, AcceptMode, Close, CommandOutcome};
@@ -29,7 +28,7 @@ use crate::gateway::proto;
 use crate::maker::{
     CommandHeader, CommandReply, CommandResult, CutoffScope, MakerCommand, MakerId,
 };
-use crate::types::{OrderId, OrderKeys};
+use crate::types::OrderId;
 
 /// Run `command` through intake's write with live at accept on, the watcher
 /// fresh at `block` (or stale for `None`).
@@ -130,14 +129,12 @@ fn an_accepted_private_order_goes_live_once_with_its_tag() -> Result<()> {
         statuses(conn, alpha)?,
         [(id(&order), proto::OrderState::Live, String::new())]
     );
-    // It trades now, is listed, and the pending round owns it, not the
-    // generic spent watch.
+    // It trades now and is listed.
     assert_eq!(postgres_db::load_live_orders_tx(conn)?.len(), 1);
     assert_eq!(
         maker_db::active_maker_orders_page_tx(conn, alpha, &[], 10, 0)?.len(),
         1
     );
-    assert!(maker_db::watched_maker_orders_tx(conn)?.is_empty());
     let submission = pending(conn, &order)?;
     assert_eq!(submission.accept_block, Some(BlockNumber::from(7)));
     assert!(submission.age_secs < 60.0);
@@ -736,8 +733,7 @@ fn the_cap_closes_each_lineage_by_its_roots_status() -> Result<()> {
             maker_db::NOTE_NOT_RECEIVED.to_owned()
         ))
     );
-    // Closed lineages are no longer watched, and a second cap does nothing.
-    assert!(maker_db::watched_maker_orders_tx(conn)?.is_empty());
+    // A second cap does nothing.
     let again = conn.transaction::<_, DbError, _>(|conn| {
         maker_db::close_unconfirmed_tx(conn, &capped, Close::NoteNotReceived)
     })?;
@@ -867,8 +863,8 @@ fn the_startup_guard_counts_what_the_gauge_counts() -> Result<()> {
 }
 
 /// The escape hatch closes a lineage whose root a settlement holds; the
-/// settlement then commits. Its remainder is a real note, so it is watched
-/// (and retired once spent), though the lineage is closed.
+/// settlement then commits. Its remainder is a real note, so the spend watch
+/// still follows it after a restart, though the lineage is closed.
 #[test]
 #[ignore = "requires SOLVER_TEST_DATABASE_URL"]
 fn a_remainder_of_a_closed_lineage_is_still_watched() -> Result<()> {
@@ -905,77 +901,13 @@ fn a_remainder_of_a_closed_lineage_is_still_watched() -> Result<()> {
         stored, "stopped",
         "the closed lineage keeps it out of the book"
     );
-    assert_eq!(maker_db::watched_maker_orders_tx(conn)?, [remainder]);
-    Ok(())
-}
-
-/// The watcher's read reaches its orders through `orders_live_status_idx`,
-/// the partial index over Active and Stopped orders, instead of scanning
-/// every order ever stored (issue #84). This runs the statement Diesel sends,
-/// statuses bound as one array parameter, against a table that is mostly
-/// maker history. It runs eight times on one connection: Diesel reuses the
-/// prepared statement, and from the sixth run PostgreSQL may switch to a
-/// generic plan, which cannot prove the index's condition.
-#[test]
-#[ignore = "requires SOLVER_TEST_DATABASE_URL"]
-fn the_watched_orders_read_uses_the_live_status_index() -> Result<()> {
-    #[derive(QueryableByName)]
-    struct IndexScans {
-        #[diesel(sql_type = diesel::sql_types::BigInt)]
-        scans: i64,
-    }
-    // The session's scans of the index not yet sent to the statistics
-    // collector, earlier transactions included. They are sent only while the
-    // session is idle outside a transaction, so a difference taken inside one
-    // transaction counts that transaction's scans.
-    fn index_scans(conn: &mut PgConnection) -> Result<i64, DbError> {
-        Ok(diesel::sql_query(
-            "SELECT pg_stat_get_xact_numscans('orders_live_status_idx'::regclass) AS scans",
-        )
-        .get_result::<IndexScans>(conn)?
-        .scans)
-    }
-    let mut fixture = TestSchema::migrated()?;
-    let conn = &mut fixture.conn;
-    let alpha = maker(conn, "alpha")?;
-    let order = note(1);
-    command(conn, alpha, 1, MakerCommand::submit(order.clone())?)?;
-    diesel::sql_query(
-        "INSERT INTO orders (note_id, raw_data, arrival_unix, status, lineage_id)
-         VALUES ($1, $2, 1, 'active', $3)",
-    )
-    .bind::<diesel::sql_types::Bytea, _>(id(&order))
-    .bind::<diesel::sql_types::Bytea, _>(order.to_bytes())
-    .bind::<diesel::sql_types::Bytea, _>(OrderKeys::from_note(&order)?.lineage_id)
-    .execute(conn)?;
-    // Finished maker orders, each with its own lineage, as on mainnet.
-    conn.batch_execute(
-        "INSERT INTO maker_commands (maker_id, request_id, seq, kind, payload, result)
-         SELECT m.maker_id, 'h' || i, 1000 + i, 'submit', '\\x00', 'accepted'
-         FROM makers m, generate_series(1, 5000) i WHERE m.name = 'alpha';
-         INSERT INTO maker_lineages (lineage_id, maker_id, request_id, root_seq, note_id, state)
-         SELECT decode('ab' || lpad(to_hex(i), 62, '0'), 'hex'), m.maker_id, 'h' || i,
-                1000 + i, decode(lpad(to_hex(i), 64, '0'), 'hex'), 'activated'
-         FROM makers m, generate_series(1, 5000) i WHERE m.name = 'alpha';
-         INSERT INTO orders (note_id, raw_data, arrival_unix, status, lineage_id)
-         SELECT decode(lpad(to_hex(i), 64, '0'), 'hex'), '\\x00', 1, 'onchain_nullified',
-                decode('ab' || lpad(to_hex(i), 62, '0'), 'hex')
-         FROM generate_series(1, 5000) i;
-         ANALYZE orders;
-         ANALYZE maker_lineages;",
-    )?;
-    for run in 1..=8 {
-        let (watched, scans) = conn.transaction::<_, DbError, _>(|conn| {
-            let before = index_scans(conn)?;
-            let watched = maker_db::watched_maker_orders_tx(conn)?;
-            Ok((watched, index_scans(conn)? - before))
-        })?;
-        assert_eq!(watched, [id(&order)], "run {run}");
-        assert!(
-            scans > 0,
-            "run {run} of the watcher's read did not use orders_live_status_idx"
-        );
-    }
+    // The rejected root is left out of the spend watch's boot read (its note
+    // may never have landed), but this remainder is ours and stays watched.
+    let watched: Vec<Vec<u8>> = postgres_db::open_order_notes_tx(conn)?
+        .iter()
+        .map(id)
+        .collect();
+    assert_eq!(watched, [remainder]);
     Ok(())
 }
 

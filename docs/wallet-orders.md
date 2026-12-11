@@ -16,14 +16,12 @@ chain, and the solver sees the spend.
    to the quote host (like the book feed), and waits up to 5 s for the answer.
 5. The solver's link thread checks the note again and hands it to ingest's
    door. Between two syncs (at most 8 orders per gap; the sync rhythm never
-   moves), ingest looks the note up with its proof, adds it to its client store
-   (which checks for a spend from the note's block), saves it without moving
-   its sync cursor and puts it in the book.
-6. Later spends are seen by one owner each:
-   - ingest's sync: public orders (found by tag) and wallet orders;
-   - the executor's own sync: the private remainders our settlements create
-     (added to its store at confirmation), when someone else spends them;
-   - the maker watcher: maker notes.
+   moves), ingest looks the note up on the node and checks its nullifier,
+   saves it without moving its sync cursor and puts it in the book. Nothing
+   is added to a client store.
+6. Later spends of every order, wallet orders and our private remainders
+   included, are seen by the spend watch (docs/spend-watch.md), which follows
+   each order's nullifier from the moment it is written.
 
 Named loop-back: an order goes in on the order link and comes back to the
 quote host as a book change on the feed.
@@ -136,10 +134,8 @@ Then, in order:
   front of the load balancer and skip our WAF; without the rate rule one
   client can hold all 64 request slots, drive the node lookups, and fill
   ingest's door.
-- Alerts (`deploy/quote-host/alerts.yml`): `QuoteHostOrderLinkDown`
-  (`quote_order_link_linked` 0 for a minute on the serving slot) and
-  `SolverUnmatchedSpendsDropped` (a spend the executor's store saw was given
-  up after 30 minutes without its order row). The request counters of
+- Alert (`deploy/quote-host/alerts.yml`): `QuoteHostOrderLinkDown`
+  (`quote_order_link_linked` 0 for a minute on the serving slot). The request counters of
   `/v1/orders` by status are on the dashboard, not alerted.
 - Switch off: `[orders] enabled = false` on the quote host's slots (deploy
   both), then `quote_feed.orders = false` on the solver (the reverse order
@@ -158,8 +154,6 @@ Then, in order:
   no alert fires. The host logs each accepted link's peer address. A
   pre-shared key over the hello (or mTLS) closes this, and is the next step
   if the link ever leaves one VPC.
-- After a lost store file, ingest re-imports private orders at startup, so some
-  private remainders have two watchers until they are done.
 - A maker's own claimed order posted through this door would become a maker
   order (inicio-labs/solver#116); makers use their gateway.
 - A private remainder of another solver's fill of a wallet order is unknown to

@@ -5,6 +5,8 @@ pub(crate) mod clearing_book;
 mod maker_index;
 mod error;
 mod matcher;
+#[cfg(test)]
+mod quote_parity;
 pub(crate) use clearing_book::ClearingBootstrap;
 pub use error::MatcherError;
 pub use matcher::*;

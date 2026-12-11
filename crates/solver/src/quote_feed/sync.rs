@@ -31,7 +31,7 @@ use tokio_util::sync::CancellationToken;
 use super::copy::{Arrival, Changed, CopyError, FeedCopy, Hello, SnapshotBuilder};
 use super::proto::{self, frame::Kind};
 use super::wire::{Decoder, PROTOCOL};
-use crate::matching::types::SwapBookSnapshot;
+use crate::matching::types::QuoteBook;
 use crate::price::PriceSnapshot;
 use crate::price_api::QuoteContext;
 use crate::swap_eta::{RememberedPrices, SettlementStats};
@@ -357,7 +357,7 @@ impl FeedHealth {
 /// session's context.
 pub struct SyncOutputs {
     pub prices: watch::Sender<Arc<PriceSnapshot>>,
-    pub book: watch::Sender<Arc<SwapBookSnapshot>>,
+    pub book: watch::Sender<Arc<QuoteBook>>,
     pub remembered: watch::Sender<Arc<RememberedPrices>>,
     pub stats: watch::Sender<Arc<SettlementStats>>,
     pub context: watch::Sender<Arc<QuoteContext>>,

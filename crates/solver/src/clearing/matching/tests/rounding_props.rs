@@ -511,11 +511,8 @@ fn check_plan(batch: &PairBatch<'_>, plan: &SettlementPlan) -> Result<(), String
         return Err("plan not solvent".into());
     }
     for e in &c.executions {
-        let order = batch
-            .orders()
-            .find(|o| o.order().id() == e.order_id)
-            .unwrap();
-        let note = order.order();
+        let order = batch.orders().find(|o| o.id() == e.order_id).unwrap();
+        let note = order.order().unwrap();
         let interval = order.fill_interval();
         if e.comparison_fill < interval.minimum || e.comparison_fill > interval.maximum {
             return Err("fill outside the order's interval".into());

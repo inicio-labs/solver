@@ -34,7 +34,7 @@ use tokio_util::sync::CancellationToken;
 use super::proto::{self, frame::Kind};
 use super::wire::{self, Context};
 use crate::book_feed::{BookBatch, BookCopy, OrderState, Pair};
-use crate::matching::types::SwapBookSnapshot;
+use crate::matching::types::QuoteBook;
 use crate::price::PriceSnapshot;
 use crate::price_api::remember_prices;
 use crate::swap_eta::{RememberedPrices, SettlementStats};
@@ -139,7 +139,7 @@ impl Touched {
 #[derive(Debug, Default)]
 pub(crate) struct Round {
     /// The new book and remembered prices, when the book changed.
-    pub(crate) published: Option<(Arc<RememberedPrices>, Arc<SwapBookSnapshot>)>,
+    pub(crate) published: Option<(Arc<RememberedPrices>, Arc<QuoteBook>)>,
     /// Whether anything changed (the round counter moved).
     pub(crate) advanced: bool,
 }
@@ -155,8 +155,8 @@ pub struct FeedState {
     prices: Arc<PriceSnapshot>,
     remembered: RememberedPrices,
     stats: Arc<SettlementStats>,
-    /// The levels published last, the "before" of the next round.
-    published: Arc<SwapBookSnapshot>,
+    /// The book published last, the "before" of the next round.
+    published: Arc<QuoteBook>,
     /// Rounds that changed something.
     seq: u64,
     started: Instant,
@@ -178,7 +178,7 @@ impl FeedState {
             prices,
             remembered: RememberedPrices::new(),
             stats,
-            published: Arc::new(SwapBookSnapshot::default()),
+            published: Arc::new(QuoteBook::default()),
             seq: 0,
             started: Instant::now(),
             pending: HashMap::new(),
@@ -305,11 +305,11 @@ impl FeedState {
                 .iter()
                 .map(|pair| (*pair, self.remembered.get(pair).copied()))
                 .collect();
-            let book = Arc::new(self.book.snapshot());
+            let book = Arc::new(self.book.quote_book());
             remember_prices(
                 &mut self.remembered,
-                &self.published,
-                &book,
+                &self.published.levels,
+                &book.levels,
                 &self.prices,
                 fee_ppm,
                 &touched.pairs,
@@ -580,7 +580,7 @@ pub struct Inputs {
 
 /// What the in-process price API reads.
 pub struct Outputs {
-    pub book: watch::Sender<Arc<SwapBookSnapshot>>,
+    pub book: watch::Sender<Arc<QuoteBook>>,
     pub remembered: watch::Sender<Arc<RememberedPrices>>,
 }
 

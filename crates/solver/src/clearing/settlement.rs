@@ -123,10 +123,12 @@ impl SettlementPlan {
             let Some(execution) = next_execution else {
                 break;
             };
-            let order = prepared.order();
-            if order.id() != execution.order_id {
+            if prepared.id() != execution.order_id {
                 continue;
             }
+            let order = prepared.order().ok_or(ClearingError::InternalInvariant(
+                "a quote order cannot settle",
+            ))?;
             filled_notes.push(order.to_filled_note(execution));
             next_execution = executions.next();
         }

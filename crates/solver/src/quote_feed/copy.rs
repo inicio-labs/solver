@@ -17,7 +17,7 @@ use thiserror::Error;
 use super::proto::{self, frame::Kind};
 use super::wire::{self, WireError};
 use crate::book_feed::{BookBatch, BookCopy, OrderState};
-use crate::matching::types::SwapBookSnapshot;
+use crate::matching::types::QuoteBook;
 use crate::price::{Markets, PriceSnapshot, SymbolQuote};
 use crate::swap_eta::{RememberedPrices, SettlementStats};
 
@@ -153,9 +153,9 @@ impl FeedCopy {
         self.book.len()
     }
 
-    /// The price levels, as the price API reads them.
-    pub fn book(&self) -> SwapBookSnapshot {
-        self.book.snapshot()
+    /// The book as the price API reads it: levels and queues.
+    pub fn book(&self) -> QuoteBook {
+        self.book.quote_book()
     }
 
     pub fn prices(&self) -> PriceSnapshot {

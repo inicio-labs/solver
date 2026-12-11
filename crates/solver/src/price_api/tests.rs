@@ -17,7 +17,7 @@ use tokio::sync::watch;
 use super::{build_app, AnswerTerms, PriceApiConfig, PriceApiState, QuoteInputs};
 use crate::book_feed::{BookEntry, BookFeed, OrderState};
 use crate::db::postgres_models::RegisteredTokenRow;
-use crate::matching::types::{BookLevel, RateKey, SwapBookSnapshot};
+use crate::matching::types::{BookLevel, QueuedOrder, QuoteBook, RateKey, SwapBookSnapshot};
 use crate::price::test_support::{asset, btc, eth, market, usdt};
 use crate::price::{MarketPlan, PairRules, PriceSnapshot};
 use crate::swap_eta::{RememberedPrices, SettlementStats};
@@ -111,7 +111,7 @@ fn app(
         .collect();
     // The receivers keep the values after their senders drop.
     let (_tx, prices) = watch::channel(Arc::new(snapshot));
-    let (_book_tx, book_rx) = watch::channel(Arc::new(book));
+    let (_book_tx, book_rx) = watch::channel(Arc::new(quote_book(book)));
     let (_remembered_tx, remembered_rx) = watch::channel(Arc::new(RememberedPrices::new()));
     let (_stats_tx, stats_rx) = watch::channel(Arc::new(stats));
     let state = PriceApiState::new(
@@ -127,6 +127,31 @@ fn app(
         &markets(),
     );
     build_app(state, &cfg())
+}
+
+/// The quote book of `levels`: each level one order offering its volume at
+/// the level's rate (the requested amount rounded up when the rate does not
+/// divide it), with no minimum fill.
+fn quote_book(levels: SwapBookSnapshot) -> QuoteBook {
+    let queues = levels
+        .iter()
+        .map(|(&pair, levels)| {
+            let orders = levels
+                .iter()
+                .map(|level| QueuedOrder {
+                    offered: level.volume,
+                    requested: u64::try_from(
+                        (u128::from(level.volume) * u128::from(level.rate.requested))
+                            .div_ceil(u128::from(level.rate.offered)),
+                    )
+                    .unwrap(),
+                    min_fill_step: 0,
+                })
+                .collect();
+            (pair, orders)
+        })
+        .collect();
+    QuoteBook { levels, queues }
 }
 
 /// Register `registered` = (faucet, decimals, ticker) and serve `snapshot`.
@@ -1443,7 +1468,7 @@ async fn live_server(wait_ms: u64, stats: SettlementStats) -> Live {
     let mut config = cfg();
     config.swap_eta_wait_ms = wait_ms;
     let (prices_tx, prices) = watch::channel(Arc::new(banded_snapshot("2")));
-    let (book_tx, book_rx) = watch::channel(Arc::new(SwapBookSnapshot::default()));
+    let (book_tx, book_rx) = watch::channel(Arc::new(QuoteBook::default()));
     let (remembered_tx, remembered_rx) = watch::channel(Arc::new(RememberedPrices::new()));
     let (_stats_tx, stats_rx) = watch::channel(Arc::new(stats));
     let (depth, depth_rx) = tokio::sync::mpsc::unbounded_channel();

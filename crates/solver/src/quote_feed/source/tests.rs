@@ -698,7 +698,8 @@ async fn book_changes_are_not_delayed_by_price_rounds() {
     let mut matcher = BookFeed::new(batches_tx);
     let (prices_tx, prices_rx) = watch::channel(prices());
     let (_stats_tx, stats_rx) = watch::channel(Arc::new(SettlementStats::default()));
-    let (book, mut book_rx) = watch::channel(Arc::new(SwapBookSnapshot::default()));
+    let (book, mut book_rx) =
+        watch::channel(Arc::new(crate::matching::types::QuoteBook::default()));
     let (remembered, _) = watch::channel(Arc::new(RememberedPrices::new()));
     let state = Arc::new(Mutex::new(FeedState::new(
         prices(),

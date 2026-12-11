@@ -27,7 +27,7 @@ use crate::client_factory::ClientFactory;
 use crate::config::SolverConfig;
 use crate::db;
 use crate::matcher::ClearingRuntime;
-use crate::matching::types::SwapBookSnapshot;
+use crate::matching::types::QuoteBook;
 use crate::pipeline::{self, PipelineConfig};
 use crate::price::{spawn_price_feed_thread, FeedMetrics};
 use crate::swap_eta::RememberedPrices;
@@ -554,7 +554,7 @@ pub async fn start(
     //       from and, when `[quote_feed]` is on, sends it to the quote hosts.
     //       Outside the shutdown join: nothing waits for it, and nothing a
     //       quote host does reaches the matcher.
-    let (book_out, book_rx) = watch::channel(Arc::new(SwapBookSnapshot::default()));
+    let (book_out, book_rx) = watch::channel(Arc::new(QuoteBook::default()));
     let (remembered_out, remembered_rx) = watch::channel(Arc::new(RememberedPrices::new()));
     let sending = config
         .quote_feed

@@ -12,10 +12,10 @@ mod types;
 pub use config::{ClearingConfig, PPM_DENOMINATOR};
 pub use matching::{PairBatch, PairMatcher};
 pub(crate) use math::{checked_mul, mul_div_floor};
+#[cfg(test)]
+pub(crate) use order::pswap_payout;
 pub use order::Order;
-pub(crate) use order::{
-    eligible_units, full_fill_fee, FillInterval, FillScale, MatchOrder, OrderKey, OrderSide,
-};
+pub(crate) use order::{eligible_units, full_fill_fee, MatchOrder, OrderKey, OrderSide};
 pub use types::{
     BatchPrice, CandidatePlan, ClearingError, ClearingOutcome, InvalidOrderReason, OrderExecution,
     PairAmounts, SettlementPlan, SkipReason, SolverAccruals,

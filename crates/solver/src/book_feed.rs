@@ -24,7 +24,9 @@ use miden_protocol::note::NoteId;
 use tokio::sync::mpsc;
 
 use crate::clearing::Order;
-use crate::matching::types::{Amount, BookLevel, RateKey, SwapBookSnapshot};
+use crate::matching::types::{
+    Amount, BookLevel, QueuedOrder, QuoteBook, RateKey, SwapBookSnapshot,
+};
 use crate::types::TokenId;
 
 /// A directed pair: what an order offers, what it requests.
@@ -182,6 +184,9 @@ impl Applied {
     }
 }
 
+/// A pair's orders in the matcher's queue order: by rate, then priority.
+type Queue = BTreeMap<(RateKey, u64), QueuedOrder>;
+
 /// A copy of the matcher's live orders, kept up to date by [`BookBatch`]es:
 /// every live order, each pair's digest, and (when asked for) each pair's
 /// price levels with their total offered volume.
@@ -194,6 +199,9 @@ pub(crate) struct BookCopy<I = NoteId> {
     pairs: HashMap<Pair, (usize, u128)>,
     /// `None` on the matcher's side, which needs no levels.
     levels: Option<HashMap<Pair, BTreeMap<RateKey, u128>>>,
+    /// Each pair's orders in the matcher's queue order (rate, then
+    /// priority), kept with the levels.
+    queues: Option<HashMap<Pair, Queue>>,
     applied: u64,
     /// Pairs whose digest differed after the last batch touching them, so
     /// each goes out of step (and back) in the log once.
@@ -206,6 +214,7 @@ impl<I> Default for BookCopy<I> {
             entries: HashMap::new(),
             pairs: HashMap::new(),
             levels: None,
+            queues: None,
             applied: 0,
             out_of_step: HashSet::new(),
         }
@@ -217,6 +226,7 @@ impl<I: OrderId> BookCopy<I> {
     pub(crate) fn with_levels() -> Self {
         Self {
             levels: Some(HashMap::new()),
+            queues: Some(HashMap::new()),
             ..Self::default()
         }
     }
@@ -260,6 +270,16 @@ impl<I: OrderId> BookCopy<I> {
                 .entry(entry.rate)
                 .or_default() += u128::from(entry.rate.offered);
         }
+        if let Some(queues) = &mut self.queues {
+            queues.entry(entry.pair).or_default().insert(
+                (entry.rate, entry.priority),
+                QueuedOrder {
+                    offered: entry.rate.offered,
+                    requested: entry.rate.requested,
+                    min_fill_step: entry.min_fill_step,
+                },
+            );
+        }
         self.entries.insert(entry.id, (entry, hash));
         [old, Some(entry.pair)]
     }
@@ -284,6 +304,14 @@ impl<I: OrderId> BookCopy<I> {
                 }
                 if pair_levels.is_empty() {
                     levels.remove(&entry.pair);
+                }
+            }
+        }
+        if let Some(queues) = &mut self.queues {
+            if let Some(queue) = queues.get_mut(&entry.pair) {
+                queue.remove(&(entry.rate, entry.priority));
+                if queue.is_empty() {
+                    queues.remove(&entry.pair);
                 }
             }
         }
@@ -338,6 +366,21 @@ impl<I: OrderId> BookCopy<I> {
     /// Publish that this copy's quotes now see every order state it applied.
     pub(crate) fn publish_applied(&self) {
         APPLIED.store(self.applied, Ordering::Relaxed);
+    }
+
+    /// Every non-empty pair's levels and orders, best first (empty without
+    /// levels).
+    pub(crate) fn quote_book(&self) -> QuoteBook {
+        let queues = self.queues.as_ref().map_or_else(HashMap::new, |queues| {
+            queues
+                .iter()
+                .map(|(&pair, queue)| (pair, queue.values().copied().collect()))
+                .collect()
+        });
+        QuoteBook {
+            levels: self.snapshot(),
+            queues,
+        }
     }
 
     /// Every non-empty pair's levels, best first (empty without levels).

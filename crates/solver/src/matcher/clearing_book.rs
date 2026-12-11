@@ -649,7 +649,13 @@ mod tests {
         routing.release_expired(&mut book, 109).unwrap();
         assert!(book.levels().is_empty());
         routing.release_expired(&mut book, 110).unwrap();
-        assert_eq!(admit(&book, false, 100)[0].order().priority_sequence(), 1);
+        assert_eq!(
+            admit(&book, false, 100)[0]
+                .order()
+                .unwrap()
+                .priority_sequence(),
+            1
+        );
         assert_eq!(book.orders[&order.id()].note().id(), order.id());
     }
 
@@ -1050,7 +1056,7 @@ mod tests {
             assert_eq!(
                 admitted
                     .iter()
-                    .map(|order| order.order().priority_sequence())
+                    .map(|order| order.order().unwrap().priority_sequence())
                     .collect::<Vec<_>>(),
                 (1..=100).collect::<Vec<_>>()
             );
@@ -1083,10 +1089,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            batch
-                .orders()
-                .map(|order| order.order().id())
-                .collect::<Vec<_>>(),
+            batch.orders().map(|order| order.id()).collect::<Vec<_>>(),
             vec![seller.id(), buyer.id()]
         );
     }
@@ -1105,7 +1108,7 @@ mod tests {
         assert_eq!(
             admit(&book, false, 100)
                 .iter()
-                .map(|order| order.order().id())
+                .map(|order| order.id())
                 .collect::<Vec<_>>(),
             expected
         );
@@ -1113,14 +1116,14 @@ mod tests {
         assert_eq!(book.orders.len(), 3);
         assert!(!admit(&book, false, 100)
             .iter()
-            .any(|order| order.order().id() == earlier.id()));
+            .any(|order| order.id() == earlier.id()));
         book.insert(&earlier).unwrap();
         book.insert(&earlier).unwrap();
         assert_eq!(book.orders.len(), 3);
         assert_eq!(
             admit(&book, false, 100)
                 .iter()
-                .map(|order| order.order().id())
+                .map(|order| order.id())
                 .collect::<Vec<_>>(),
             expected
         );
@@ -1139,13 +1142,13 @@ mod tests {
         book.insert(&child).unwrap();
         book.deactivate(parent.id());
         book.deactivate(parent.id());
-        assert_eq!(admit(&book, false, 100)[0].order().id(), child.id());
+        assert_eq!(admit(&book, false, 100)[0].id(), child.id());
         book.apply(BookUpdate {
             removed: vec![parent.id()],
             active: vec![child.clone()],
             maker_updates: Vec::new(),
         });
-        assert_eq!(admit(&book, false, 100)[0].order().id(), child.id());
+        assert_eq!(admit(&book, false, 100)[0].id(), child.id());
     }
 
     #[tokio::test]
@@ -1190,7 +1193,7 @@ mod tests {
         assert!(book.levels().is_empty());
         book.insert(&order).unwrap();
         assert_eq!(book.pairs.len(), 1);
-        assert_eq!(admit(&book, false, 100)[0].order().id(), order.id());
+        assert_eq!(admit(&book, false, 100)[0].id(), order.id());
     }
 
     #[tokio::test(start_paused = true)]

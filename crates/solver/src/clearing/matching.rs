@@ -342,7 +342,7 @@ impl<'batch, 'order> PairMatcher<'batch, 'order> {
             let jumped_to_full_fill = spends_whole_note && whole_note == WholeNote::AsFullFill;
             let raised = if jumped_to_full_fill { maximum } else { raised };
             tracing::debug!(
-                order_id = %order.order().id(),
+                order_id = %order.id(),
                 from = %fill,
                 to = %raised,
                 short,

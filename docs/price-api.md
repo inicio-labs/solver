@@ -161,10 +161,11 @@ within the off-market tolerance it is `tolerated` (reason `liquidity`), beyond
 it `off_market` (reason `price`).
 
 The expected price is an estimate for the next batch, on the book as it is
-now. Not modelled: a maker's own crossed orders, which the solver leaves out
-while pricing; all-or-nothing orders; the solver's fallback to the mid when
-nothing can trade at the band price; the per-side order cap; and the Binance
-mid moving before the batch. Show it as "≈", with `requestedAmount` as the
+now. Not modelled in the price (the `/v2/swap-eta` fill fields do model the
+last two): a maker's own crossed orders, which the solver leaves out
+while pricing; the solver's fallback to the mid when nothing can trade at the
+band price; the Binance mid moving before the batch; all-or-nothing orders;
+and the per-side order cap. Show it as "≈", with `requestedAmount` as the
 guaranteed minimum, and ask again right before the user signs.
 
 ### `GET /v2/pairs` — what the solver swaps
@@ -297,7 +298,7 @@ whole offered token.
 | `priceBand` | judged against `expectedPrice`. `at_market`: fills at it · `tolerated`: fills once the price moves up to 0.5% (set per deployment) in the order's favour; its fill fields are judged at the price where it starts to fill · `off_market`: further than that |
 | `fillStatus`, `reason` | `full`, `partial` or `none`; for `none`, why: `price`, `liquidity`, `no_market` or `no_price` |
 | `fillableOfferedAmount`, `fillableRequestedAmount` | how much of the order fills now, at the order's own rate |
-| `maxOfferedAmount` | the most of the offered token an order at this rate fills now, after the orders ahead of it; not capped by `offeredAmount` ("max you can swap now") |
+| `maxOfferedAmount` | the most of the offered token an order at this rate, with no minimum fill, fills now; not capped by `offeredAmount` ("max you can swap now"). It can be above `0` while the order itself gets `none`: a larger order can take an all-or-nothing order on the other side that this one is too small for |
 | `expectedRequestedAmount` | what a full fill pays: `expectedPrice` less the fee, never less than `requestedAmount` |
 | `feePpm`, `feeAmount` | the clearing fee, and what it takes from that full fill (requested token). It only comes out of the surplus over the ask, so it is smaller, down to `0`, for an order that is not at market |
 | `marketPrice` | as on `/v2/pair-price` |
@@ -311,13 +312,21 @@ Without a price, `priceBand`, `maxOfferedAmount`, `expectedRequestedAmount`,
 `200` with reason `no_market` or `no_price`. Off market, `maxOfferedAmount` is
 `null`. Optional fields are `null`, never omitted.
 
+The fill fields are the matcher's own answer: the solver clears the pair's
+live orders with this order added, last among the orders at its rate, the way
+one batch clears them. So every order's minimum fill counts (this order's
+`min_fill_step` included), and so does the cap on how many orders of each
+side one batch takes. `maxOfferedAmount` comes from a second such clearing,
+with the order as large as an amount can be and no minimum.
+
 The verdict is advisory: nothing is reserved, so two wallets can be told
-`full` for the same liquidity. It counts the solver's own book only. Not
-modelled: external liquidity routing, the per-side order cap of one batch,
-and other orders' own minimum fills (an all-or-nothing order counts in full
-even when it could not fill against this one); on a pair with a band, also
-what [Pairs with a price band](#pairs-with-a-price-band) lists. Errors: see
-[Status codes](#status-codes).
+`full` for the same liquidity. It is the book as it is now: orders that
+arrive later can change it. The solver fills the most volume first, so a
+later order can even take this one's place, for example an all-or-nothing
+order on the same side that trades more. It counts the solver's own book
+only; external liquidity routing is not modelled. On a pair with a band, the
+price itself is an estimate: see [Pairs with a price band](#pairs-with-a-price-band).
+Errors: see [Status codes](#status-codes).
 
 ### `GET /v1/swap-eta` — the original check (frozen)
 

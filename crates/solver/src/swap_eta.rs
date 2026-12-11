@@ -19,7 +19,9 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
-use miden_protocol::asset::AssetAmount;
+use miden_protocol::asset::{AssetAmount, FungibleAsset};
+use miden_protocol::note::NoteId;
+use miden_protocol::Word;
 use ruint::aliases::U256;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, RoundingStrategy};
@@ -28,9 +30,9 @@ use serde::Serialize;
 use crate::clearing::bounded::{self, compare, Band, Leg, Legs, Walked};
 use crate::clearing::{
     checked_mul, eligible_units, full_fill_fee, mul_div_floor, BatchPrice, ClearingConfig,
-    ClearingError, FillInterval, FillScale, OrderSide, PPM_DENOMINATOR,
+    ClearingError, ClearingOutcome, MatchOrder, OrderSide, PairBatch, PairMatcher, PPM_DENOMINATOR,
 };
-use crate::matching::types::{BookLevel, RateKey};
+use crate::matching::types::{BookLevel, QueuedOrder, RateKey};
 use crate::price::{OrderMarket, PricePrecision};
 use crate::types::{TokenId, UnixSecs};
 
@@ -220,28 +222,31 @@ impl Verdict {
 
 /// What the matcher would do now with `order` on `side` of its clearing
 /// pair, at `price` (the expected batch price, [`expected_price`]: the mid on
-/// a pair without a band), against the resting levels on its own side and
-/// the opposite side, best first.
+/// a pair without a band). `tokens` are the order's (offered, requested)
+/// tokens; `same_side` and `opposite` are the pair's live orders on the
+/// order's side and the other, in the matcher's queue order.
 ///
-/// Mirrors one clearing tick with the matcher's own rules ([`eligible_units`],
-/// [`FillScale`], [`full_fill_fee`]): opposite levels eligible at the same
-/// price supply the order; same-side levels at a better or equal rate are
-/// served first (the new order joins its rate last). A tolerated order is
-/// judged at its trigger price, the first price it would clear at. Not
-/// modelled: external liquidity routing, the per-side order cap, and the
-/// opposite orders' own minimum fills (an all-or-nothing order counts in full).
+/// The price band comes from the matcher's eligibility rule
+/// ([`eligible_units`]); a tolerated order is judged at its trigger price,
+/// the first price it would clear at. The fill is the matcher's own: the
+/// pair's batch is built as a tick builds it (each side's eligible orders,
+/// best first, up to the window), the order joining its rate last, and
+/// cleared by [`PairMatcher::clear`]. So every order's minimum fill counts,
+/// the order's own included, and the answer is what one tick would do with
+/// this book. `max_offered` comes from a second clearing, with the order
+/// made as large as an amount can be and no minimum. Not modelled: external
+/// liquidity routing.
 pub(crate) fn judge(
     side: OrderSide,
     price: BatchPrice,
     terms: VerdictTerms,
     order: ProposedOrder,
-    same_side: &[BookLevel],
-    opposite: &[BookLevel],
+    tokens: (TokenId, TokenId),
+    same_side: &[QueuedOrder],
+    opposite: &[QueuedOrder],
 ) -> Result<Verdict, ClearingError> {
     let ProposedOrder {
-        offered,
-        requested,
-        min_fill_step,
+        offered, requested, ..
     } = order;
     let fee_ppm = terms.fee_ppm;
     let requested_amount = AssetAmount::new(requested)?;
@@ -260,70 +265,44 @@ pub(crate) fn judge(
         fee: u64::try_from(fee).unwrap_or(u64::MAX),
     };
 
-    // The price the order is judged at, and its fill rate there.
+    // The price the order is judged at.
     let eligible_at = |at| eligible_units(side, at, fee_ppm, offered, requested);
-    let (band, clear_at, units) = if let Some(units) = eligible_at(price)? {
-        (PriceBand::AtMarket, price, units)
+    let (band, clear_at) = if eligible_at(price)?.is_some() {
+        (PriceBand::AtMarket, price)
     } else if eligible_at(tolerance_edge(side, price, terms.tolerance_bps)?)?.is_some() {
-        let trigger = trigger_price(side, fee_ppm, offered, requested)?;
-        let units = eligible_at(trigger)?.ok_or(ClearingError::InternalInvariant(
-            "an order is not eligible at its trigger price",
-        ))?;
-        (PriceBand::Tolerated, trigger, units)
+        (
+            PriceBand::Tolerated,
+            trigger_price(side, fee_ppm, offered, requested)?,
+        )
     } else {
         return Ok(unfilled(PriceBand::OffMarket));
     };
-    let scale = FillScale::new(units.0, units.1);
-    let FillInterval {
-        minimum,
-        maximum: worth,
-    } = scale.fill_interval(AssetAmount::new(min_fill_step)?, requested_amount)?;
 
-    // Both sides in requested units at `clear_at`.
-    let opposite_side = side.opposite();
-    let mut supply = U256::ZERO;
-    for level in opposite {
-        let (level_offered, level_requested) = (level.rate.offered, level.rate.requested);
-        if eligible_units(
-            opposite_side,
-            clear_at,
-            fee_ppm,
-            level_offered,
-            level_requested,
-        )?
-        .is_none()
-        {
-            // Eligibility is monotone in the book's rate order.
-            break;
-        }
-        supply += U256::from(level.volume);
-    }
-    let rate = RateKey::new(requested, offered);
-    let mut ahead = U256::ZERO;
-    for level in same_side.iter().take_while(|level| level.rate <= rate) {
-        ahead += value(side, clear_at, level.volume)?;
-    }
-    let room = supply.saturating_sub(ahead);
-    let max_offered = u64::try_from(mul_div_floor(offered, room, worth)?).unwrap_or(u64::MAX);
-
-    let fill = room.min(worth);
-    let (status, fillable_offered, fillable_requested) = if fill == worth {
-        (FillStatus::Full, offered, requested)
-    } else if fill > U256::ZERO && fill >= minimum {
-        // A partial fill pays the note's own ratio, as the matcher pays it,
-        // and releases what PSWAP releases for that payment.
-        let paid = scale.to_payment_ceil(fill)?.as_u64();
-        let released = to_u64(mul_div_floor(offered, paid, requested)?)?;
-        match released {
-            0 => (FillStatus::None, 0, 0),
-            // Rounded up, the payment can reach the whole ask: then the
-            // whole note settles.
-            _ if paid == requested => (FillStatus::Full, offered, requested),
-            _ => (FillStatus::Partial, released, paid),
-        }
-    } else {
-        (FillStatus::None, 0, 0)
+    let pair = QuotePair {
+        side,
+        price: clear_at,
+        config: ClearingConfig {
+            protocol_fee_ppm: fee_ppm,
+            ..ClearingConfig::default()
+        },
+        tokens,
+        same_side,
+        opposite,
     };
+    let (status, fillable_offered, fillable_requested) = match pair.fill(order)? {
+        Some(fill) if fill.paid >= requested => (FillStatus::Full, offered, requested),
+        Some(fill) if fill.released > 0 => (FillStatus::Partial, fill.released, fill.paid),
+        _ => (FillStatus::None, 0, 0),
+    };
+    // As large an order at the same rate as an amount allows, with no
+    // minimum: how much of the offered token the book takes at this rate.
+    let scale = AssetAmount::MAX.as_u64() / offered.max(requested).max(1);
+    let largest = ProposedOrder {
+        offered: offered * scale,
+        requested: requested * scale,
+        min_fill_step: 0,
+    };
+    let max_offered = pair.fill(largest)?.map_or(0, |fill| fill.released);
     Ok(Verdict {
         status,
         fillable_offered,
@@ -331,6 +310,121 @@ pub(crate) fn judge(
         max_offered: Some(max_offered),
         ..unfilled(band)
     })
+}
+
+/// One order's fill in a clearing: what it is paid (requested units) and
+/// what its note gives out (offered units).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QuoteFill {
+    paid: u64,
+    released: u64,
+}
+
+/// A pair's live orders, cleared at `price` the way one tick clears them.
+struct QuotePair<'a> {
+    side: OrderSide,
+    price: BatchPrice,
+    config: ClearingConfig,
+    /// The (offered, requested) tokens of an order on `side`.
+    tokens: (TokenId, TokenId),
+    same_side: &'a [QueuedOrder],
+    opposite: &'a [QueuedOrder],
+}
+
+impl QuotePair<'_> {
+    /// What one tick fills of `order` with the pair's orders, `order` added
+    /// last at its rate on `side`; `None` when it is not filled.
+    fn fill(&self, order: ProposedOrder) -> Result<Option<QuoteFill>, ClearingError> {
+        let ours = QueuedOrder {
+            offered: order.offered,
+            requested: order.requested,
+            min_fill_step: order.min_fill_step,
+        };
+        let rate = RateKey::new(order.requested, order.offered);
+        let at = self
+            .same_side
+            .partition_point(|queued| RateKey::new(queued.requested, queued.offered) <= rate);
+        let ours_id = quote_order_id(0, 0);
+        let same_side = self.same_side[..at]
+            .iter()
+            .enumerate()
+            .map(|(i, queued)| (quote_order_id(1, i), *queued))
+            .chain(std::iter::once((ours_id, ours)))
+            .chain(
+                self.same_side[at..]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, queued)| (quote_order_id(1, at + i), *queued)),
+            );
+        let opposite = self
+            .opposite
+            .iter()
+            .enumerate()
+            .map(|(i, queued)| (quote_order_id(2, i), *queued));
+        let (offered_token, requested_token) = self.tokens;
+        let same_side = self.admit(same_side, self.side, (offered_token, requested_token))?;
+        let opposite = self.admit(
+            opposite,
+            self.side.opposite(),
+            (requested_token, offered_token),
+        )?;
+        let (sells, buys) = match self.side {
+            OrderSide::SellBase => (same_side, opposite),
+            OrderSide::BuyBase => (opposite, same_side),
+        };
+        let batch = PairBatch::new(self.price, sells, buys);
+        let ClearingOutcome::Accepted(plan) = PairMatcher::new(&batch, &self.config).clear()?
+        else {
+            return Ok(None);
+        };
+        Ok(plan
+            .candidate
+            .executions
+            .iter()
+            .find(|execution| execution.order_id == ours_id)
+            .map(|execution| QuoteFill {
+                paid: execution.payment.amount().as_u64(),
+                released: execution.release.amount().as_u64(),
+            }))
+    }
+
+    /// One side's batch orders, as the matcher admits them: eligible at the
+    /// price, best first, up to the window; eligibility is monotone in queue
+    /// order, so the first order that is not eligible ends the side.
+    fn admit(
+        &self,
+        queue: impl Iterator<Item = (NoteId, QueuedOrder)>,
+        side: OrderSide,
+        (offered_token, requested_token): (TokenId, TokenId),
+    ) -> Result<Vec<MatchOrder<'static>>, ClearingError> {
+        let mut admitted = Vec::new();
+        for (id, queued) in queue {
+            if admitted.len() == self.config.max_orders_per_side {
+                break;
+            }
+            let Some(order) = MatchOrder::for_quote(
+                id,
+                FungibleAsset::new(offered_token, queued.offered)?,
+                FungibleAsset::new(requested_token, queued.requested)?,
+                AssetAmount::new(queued.min_fill_step)?,
+                side,
+                self.price,
+                self.config.protocol_fee_ppm,
+            )?
+            else {
+                break;
+            };
+            admitted.push(order);
+        }
+        Ok(admitted)
+    }
+}
+
+/// An ID that tells a quote's orders apart in its clearing: `group` 0 is the
+/// order quoted, 1 its side's orders, 2 the other side's.
+fn quote_order_id(group: u32, index: usize) -> NoteId {
+    let index = u64::try_from(index).unwrap_or(u64::MAX);
+    NoteId::from_raw(Word::from([group, 0, (index >> 32) as u32, index as u32]))
 }
 
 /// What the price API adds to the mirrored book before walking it.
@@ -732,6 +826,48 @@ mod tests {
         }
     }
 
+    /// `levels` as orders: each level one order offering its volume at the
+    /// level's rate (requested rounded up), with no minimum fill.
+    fn queue(levels: &[BookLevel]) -> Vec<QueuedOrder> {
+        levels
+            .iter()
+            .map(|level| QueuedOrder {
+                offered: level.volume,
+                requested: u64::try_from(
+                    (u128::from(level.volume) * u128::from(level.rate.requested))
+                        .div_ceil(u128::from(level.rate.offered)),
+                )
+                .unwrap(),
+                min_fill_step: 0,
+            })
+            .collect()
+    }
+
+    /// [`judge`] on the A/B pair (base A), with `same` and `opposite` as
+    /// one order per level.
+    fn judge_levels(
+        side: OrderSide,
+        price: BatchPrice,
+        terms: VerdictTerms,
+        order: ProposedOrder,
+        same: &[BookLevel],
+        opposite: &[BookLevel],
+    ) -> Result<Verdict, ClearingError> {
+        let tokens = match side {
+            OrderSide::SellBase => (tok_a(), tok_b()),
+            OrderSide::BuyBase => (tok_b(), tok_a()),
+        };
+        judge(
+            side,
+            price,
+            terms,
+            order,
+            tokens,
+            &queue(same),
+            &queue(opposite),
+        )
+    }
+
     /// The A/B pair at 2 B per A, with a 30 bps band and `reference` B as
     /// the pretend order's size (0-decimal tokens).
     fn banded(side: OrderSide, reference: u64) -> OrderMarket {
@@ -954,7 +1090,7 @@ mod tests {
     /// Sell 1_000_000 A units for `requested` B against `same` and `opposite`.
     fn sell(requested: u64, same: &[BookLevel], opposite: &[BookLevel]) -> Verdict {
         let order = order(1_000_000, requested);
-        judge(OrderSide::SellBase, two(), TERMS, order, same, opposite).unwrap()
+        judge_levels(OrderSide::SellBase, two(), TERMS, order, same, opposite).unwrap()
     }
 
     /// A buyer of A paying 2.14 B per A: eligible at 2 and at 2.01.
@@ -1013,7 +1149,7 @@ mod tests {
         let ahead = level(900_000, 2_000_000, 2_000_000);
         let sellers = [level(1_900_000, 1_000_000, 1_500_000)];
         let order = order(2_000_000, 990_000);
-        let q = judge(OrderSide::BuyBase, two(), TERMS, order, &[ahead], &sellers).unwrap();
+        let q = judge_levels(OrderSide::BuyBase, two(), TERMS, order, &[ahead], &sellers).unwrap();
         assert_eq!(q.status, FillStatus::Partial);
         assert_eq!(
             (q.fillable_offered, q.fillable_requested),
@@ -1041,7 +1177,7 @@ mod tests {
                 min_fill_step,
                 ..order(1_000_000, 1_990_000)
             };
-            judge(
+            judge_levels(
                 OrderSide::SellBase,
                 two(),
                 TERMS,
@@ -1061,11 +1197,12 @@ mod tests {
     }
 
     #[test]
-    fn a_partial_fill_that_pays_the_whole_ask_is_full() {
-        // Worth 2_000 B. Buyers for 1_999 B pay ceil(1_999 / 2) = 1_000 B,
-        // the whole ask, so the whole note settles.
+    fn buyers_fill_whole_base_units_only() {
+        // Worth 2_000 B. Buyers for 1_999 B buy floor(1_999 / 2) = 999 A at
+        // 2 B per A, so the matcher fills 999 of the 1_000 A (paid at the
+        // note's own ratio), not the whole note.
         let order = order(1_000, 1_000);
-        let q = judge(
+        let q = judge_levels(
             OrderSide::SellBase,
             two(),
             TERMS,
@@ -1074,8 +1211,9 @@ mod tests {
             &deep_buyers(1_999),
         )
         .unwrap();
-        assert_eq!(q.status, FillStatus::Full);
-        assert_eq!((q.fillable_offered, q.fillable_requested), (1_000, 1_000));
+        assert_eq!(q.status, FillStatus::Partial);
+        assert_eq!((q.fillable_offered, q.fillable_requested), (999, 999));
+        assert_eq!(q.max_offered, Some(999));
     }
 
     #[test]
@@ -1119,7 +1257,7 @@ mod tests {
         let sellers = [level(1_900_000, 1_000_000, 1_000_000)];
         let at = |requested| {
             let order = order(2_000_000, requested);
-            judge(OrderSide::BuyBase, two(), TERMS, order, &[], &sellers).unwrap()
+            judge_levels(OrderSide::BuyBase, two(), TERMS, order, &[], &sellers).unwrap()
         };
         let q = at(999_000);
         assert_eq!(q.band, PriceBand::AtMarket);
@@ -1129,7 +1267,7 @@ mod tests {
         assert_eq!(at(999_001).band, PriceBand::Tolerated);
         // The buyer's rule is looser than 1 − fee: the fee stops at the surplus.
         let order = order(4_000_000, 1_998_001);
-        let q = judge(OrderSide::BuyBase, two(), TERMS, order, &[], &sellers).unwrap();
+        let q = judge_levels(OrderSide::BuyBase, two(), TERMS, order, &[], &sellers).unwrap();
         assert_eq!(q.band, PriceBand::AtMarket);
         assert_eq!((q.expected_requested, q.fee), (1_998_001, 1_999));
     }
@@ -1147,7 +1285,7 @@ mod tests {
             8_000_000_000,
         )];
         let order = order(eth, 2_485_012_500);
-        let v = judge(OrderSide::SellBase, price, TERMS, order, &[], &buyers).unwrap();
+        let v = judge_levels(OrderSide::SellBase, price, TERMS, order, &[], &buyers).unwrap();
         assert_eq!((v.band, v.status), (PriceBand::AtMarket, FillStatus::Full));
         assert_eq!(
             (v.fillable_offered, v.fillable_requested),
@@ -1172,7 +1310,7 @@ mod tests {
         let usdt = 10_000_000_000u64;
         let eth = (Decimal::from(usdt) * fill * Decimal::from(10u64.pow(12))).floor();
         let order = order(usdt, eth.try_into().unwrap());
-        let q = judge(OrderSide::BuyBase, price, TERMS, order, &[], &[]).unwrap();
+        let q = judge_levels(OrderSide::BuyBase, price, TERMS, order, &[], &[]).unwrap();
         assert_eq!(q.band, PriceBand::AtMarket);
     }
 

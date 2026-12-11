@@ -210,8 +210,8 @@ pub async fn run_ingest(
         // time — so cancellation is still effectively instant in practice.
         // Wallet orders are served here, a few per gap, on this thread, with
         // ingest's client. Nothing is imported: the spend watch follows each
-        // order from its row, and checks a new note from genesis, so a spend
-        // that lands before the row is still found. `biased` puts the due
+        // order from its row, and checks a new note from the block it landed
+        // in, so a spend that lands before the row is still found. `biased` puts the due
         // sync before a waiting order: no order starts once the sync is due.
         let mut served = 0;
         loop {

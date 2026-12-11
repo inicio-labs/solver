@@ -7,7 +7,8 @@
 //!
 //! Each round it reads the chain tip once. When a new block is there, it asks
 //! the node which watched nullifiers were spent: notes it watched before from
-//! the block after the last one it checked (a few blocks of overlap), new
+//! the block after the last one it checked, less 100 blocks of overlap
+//! (1,000 every 300th scan), new
 //! notes from the block they landed in (asked from the node by note ID), both
 //! up to that tip. A spent note's order is marked
 //! spent through `write_book`, the same write and maker report as every other
@@ -18,7 +19,9 @@
 //!
 //! A database write that fails for a moment is retried first next round. A
 //! node that fails only delays the next round. A fatal write error stops the
-//! solver, like every other writer.
+//! solver, like every other writer. A round counts for readiness only when
+//! every check in it worked: while new notes keep failing their first check,
+//! `/readyz` turns unready like for any other failure.
 //!
 //! [`PgPool::write_book_with`]: crate::db::postgres_pool::PgPool::write_book_with
 
@@ -334,6 +337,9 @@ pub(crate) async fn run(
     let mut watcher = Watcher::default();
     // Spends found but not yet written; retried before any new check.
     let mut unwritten: Vec<NoteId> = Vec::new();
+    // The last check of new notes failed: rounds do not count for readiness
+    // until one works, so notes that never get their first check show.
+    let mut new_notes_failing = false;
     let mut ticks = tokio::time::interval(interval);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -348,6 +354,7 @@ pub(crate) async fn run(
         if unwritten.is_empty() {
             match watcher.check(chain.as_ref()).await {
                 Ok(round) => {
+                    new_notes_failing = round.fresh_failed.is_some();
                     if let Some(error) = &round.fresh_failed {
                         NODE_ERRORS.fetch_add(1, Ordering::Relaxed);
                         tracing::warn!(%error, "spend watch: check of new notes failed; retrying next round");
@@ -402,7 +409,9 @@ pub(crate) async fn run(
                 }
             }
         }
-        last_round_unix_seconds.store(now_unix(), Ordering::Relaxed);
+        if !new_notes_failing {
+            last_round_unix_seconds.store(now_unix(), Ordering::Relaxed);
+        }
     }
     tracing::info!("spend watch cancelled, shutting down");
 }
@@ -503,6 +512,9 @@ pub enum SpendSource {
     Startup,
 }
 
+/// How many sources there are: the length of every per-source array.
+const SOURCES: usize = SpendSource::ALL.len();
+
 impl SpendSource {
     const ALL: [SpendSource; 5] = [
         SpendSource::Watcher,
@@ -523,11 +535,12 @@ impl SpendSource {
     }
 }
 
-static ORDERS_SPENT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static ORDERS_SPENT: [AtomicU64; SOURCES] = [const { AtomicU64::new(0) }; SOURCES];
 
 /// Counts `rows` orders `source` changed to spent. Called inside the write's
-/// transaction: a write that rolls back and is retried counts again, which
-/// is rare (a lost connection) and only inflates that source.
+/// transaction; the count joins `solver_orders_spent_total` only when that
+/// transaction commits ([`spends_committed`]), so a write that rolls back
+/// and is retried counts once.
 pub(crate) fn count_spent(source: SpendSource, rows: usize) {
     if rows > 0 {
         UNCOMMITTED_SPENT.with(|pending| {
@@ -541,13 +554,13 @@ pub(crate) fn count_spent(source: SpendSource, rows: usize) {
 thread_local! {
     /// Spends written by the transaction running on this thread, counted
     /// only once it commits: a write that rolls back changed nothing.
-    static UNCOMMITTED_SPENT: std::cell::Cell<[u64; 5]> = const { std::cell::Cell::new([0; 5]) };
+    static UNCOMMITTED_SPENT: std::cell::Cell<[u64; SOURCES]> = const { std::cell::Cell::new([0; SOURCES]) };
 }
 
 /// The database writer calls this when a transaction commits: its spends
 /// join `solver_orders_spent_total`.
 pub(crate) fn spends_committed() {
-    let counts = UNCOMMITTED_SPENT.with(|pending| pending.replace([0; 5]));
+    let counts = UNCOMMITTED_SPENT.with(|pending| pending.replace([0; SOURCES]));
     for (total, count) in ORDERS_SPENT.iter().zip(counts) {
         if count > 0 {
             total.fetch_add(count, Ordering::Relaxed);
@@ -558,7 +571,7 @@ pub(crate) fn spends_committed() {
 /// The database writer calls this when a transaction starts or does not
 /// commit: its spends are dropped.
 pub(crate) fn spends_dropped() {
-    UNCOMMITTED_SPENT.with(|pending| pending.set([0; 5]));
+    UNCOMMITTED_SPENT.with(|pending| pending.set([0; SOURCES]));
 }
 
 #[cfg(test)]
@@ -907,6 +920,59 @@ mod tests {
             5_000 + DEEP_EVERY_SCANS - DEEP_OVERLAP_BLOCKS,
             "the {DEEP_EVERY_SCANS}th scan re-reads further back"
         );
+    }
+
+    /// Waits up to five seconds for `done`.
+    async fn eventually(what: &str, done: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires SOLVER_TEST_DATABASE_URL"]
+    async fn rounds_whose_new_notes_fail_do_not_count_for_readiness() {
+        let db = crate::db::postgres_test::TestDb::new().await.unwrap();
+        let chain = Arc::new(Chain::default());
+        chain.at(500);
+        *chain.fail_lookup.lock().unwrap() = true;
+        let door = Door::default();
+        let inbox = door.open().expect("opens once");
+        door.send(vec![watch(1)]);
+        let (book_tx, _book_rx) = mpsc::channel(4);
+        let cancel = CancellationToken::new();
+        let last_round = Arc::new(AtomicU64::new(0));
+        let watcher = tokio::spawn(run(
+            chain.clone(),
+            inbox,
+            db.pool.clone(),
+            book_tx,
+            Duration::from_millis(10),
+            cancel.clone(),
+            last_round.clone(),
+        ));
+
+        // Rounds run, the new note's first check fails each time: readiness
+        // never moves.
+        eventually("three failed lookups", || {
+            chain.lookups.lock().unwrap().len() >= 3
+        })
+        .await;
+        assert_eq!(last_round.load(Ordering::Relaxed), 0);
+
+        // The node answers again: the next round counts.
+        *chain.fail_lookup.lock().unwrap() = false;
+        eventually("a round that counts", || {
+            last_round.load(Ordering::Relaxed) > 0
+        })
+        .await;
+
+        cancel.cancel();
+        watcher.await.unwrap();
     }
 
     #[test]

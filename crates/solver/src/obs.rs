@@ -49,7 +49,8 @@ use crate::types::{now_unix, BookUpdate, ExecutionBatch};
 pub struct ObsState {
     pub db_pool: DbPool,
     pub last_sync_unix_seconds: Arc<AtomicU64>,
-    /// When the spend watch last finished a round; starts at "now" like
+    /// When the spend watch last finished a round in which every check
+    /// worked; starts at "now" like
     /// `last_sync_unix_seconds`.
     pub spend_watch_unix_seconds: Arc<AtomicU64>,
     pub readiness_freshness_secs: u64,

@@ -62,7 +62,9 @@ boot: every open order ───┘     (unbounded channel)        │
   at `warn`; the next round repeats the same checks. Nothing is lost. The two
   scans are committed on their own: new notes that keep failing (their
   lookup, or a scan over too many pages) never stop the checks of watched
-  ones.
+  ones. A round whose new notes failed does not count for `/readyz`: while
+  they keep failing, it turns 503 after `readiness_freshness_secs`, and one
+  round that checks them makes it ready again.
 - **Short database error:** the spends found are kept and written first next
   round, before any new check.
 - **The database refuses the write** (a constraint, a trigger, a missing
@@ -76,8 +78,8 @@ boot: every open order ───┘     (unbounded channel)        │
   a stored row the write cannot read (a maker order whose depth does not fit
   a `u32`), a panic in the write, or a write slower than the 30-second write
   deadline every time. The log names the error; fix the row by hand.
-- **Stale:** `/readyz` returns 503 once the last finished round is older than
-  `readiness_freshness_secs`.
+- **Stale:** `/readyz` returns 503 once the last round that counts (every
+  check in it worked) is older than `readiness_freshness_secs`.
 
 ## Limits
 

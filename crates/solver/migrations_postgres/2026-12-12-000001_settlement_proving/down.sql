@@ -7,6 +7,3 @@ UPDATE settlement_attempts SET status = 'prepared' WHERE status = 'proving';
 ALTER TABLE settlement_attempts DROP CONSTRAINT settlement_attempts_status_check;
 ALTER TABLE settlement_attempts ADD CONSTRAINT settlement_attempts_status_check
     CHECK (status IN ('prepared', 'uncertain', 'rejected'));
-
--- `maker_events` keeps `settlement_submitted`: the feed never deletes an
--- event, and the previous binary streams one with an empty body.

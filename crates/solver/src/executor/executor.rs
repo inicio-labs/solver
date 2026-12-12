@@ -487,6 +487,19 @@ async fn release_held(
     Ok(())
 }
 
+/// An attempt whose status alone says it can never commit, and why; `None`
+/// when only the chain can tell.
+fn never_reached_chain(status: SettlementStatus) -> Option<ReleaseCause> {
+    match status {
+        // Rejected by the node at submission: it never entered the chain.
+        SettlementStatus::Rejected => Some(ReleaseCause::Refused),
+        // Reserved but never sent: a proof under way when the solver stopped,
+        // or a failed proof whose void did not commit.
+        SettlementStatus::Proving => Some(ReleaseCause::NotSent),
+        SettlementStatus::Prepared | SettlementStatus::Uncertain => None,
+    }
+}
+
 /// What the chain says about our settlement transaction. Decided only from
 /// our transaction ID — never from payback or remainder note IDs, which
 /// another filler of the same parent and amount reproduces exactly.
@@ -1320,16 +1333,9 @@ impl Executor {
             })
             .await;
         match voided {
-            Ok(released) => {
-                if released.found {
-                    metrics::record_release(
-                        ReleaseCause::NotSent,
-                        released.update.active.len(),
-                        released.unconfirmed > 0,
-                    );
-                }
-                Ok(then)
-            }
+            // Counted once, as a failure before submission (`then`), not
+            // also as a release.
+            Ok(_) => Ok(then),
             Err(error) if error.is_fatal() => Err(error.into()),
             Err(error) => {
                 tracing::warn!(
@@ -1544,17 +1550,8 @@ impl Executor {
     /// for the solver account's transactions over the attempt's validity window.
     async fn transaction_outcome(&self, settlement: &PendingSettlement) -> ExecResult<TxOutcome> {
         let tx_id = settlement.id();
-        match settlement.attempt.settlement_status()? {
-            // Rejected by the node at submission: it never entered the chain.
-            SettlementStatus::Rejected => {
-                return Ok(TxOutcome::NeverCommits(ReleaseCause::Refused));
-            }
-            // Reserved but never sent: a proof that failed, or one under way
-            // when the solver stopped.
-            SettlementStatus::Proving => {
-                return Ok(TxOutcome::NeverCommits(ReleaseCause::NotSent));
-            }
-            SettlementStatus::Prepared | SettlementStatus::Uncertain => {}
+        if let Some(cause) = never_reached_chain(settlement.attempt.settlement_status()?) {
+            return Ok(TxOutcome::NeverCommits(cause));
         }
         let record = match self
             .client
@@ -2482,6 +2479,99 @@ mod recovery_tests {
             TxOutcome::NeverCommits(ReleaseCause::Expired),
             "never recorded: it may never have reached the node"
         );
+    }
+
+    /// After a restart, an attempt still `proving` was never sent: it is
+    /// released at once, without asking the chain or waiting for expiry,
+    /// and its orders go back to the matcher.
+    #[tokio::test]
+    #[ignore = "requires SOLVER_TEST_DATABASE_URL"]
+    async fn an_attempt_still_proving_at_startup_is_released_at_once() -> Result<()> {
+        assert_eq!(
+            "proving".parse::<SettlementStatus>().ok(),
+            Some(SettlementStatus::Proving)
+        );
+        for (status, expected) in [
+            (SettlementStatus::Proving, Some(ReleaseCause::NotSent)),
+            (SettlementStatus::Rejected, Some(ReleaseCause::Refused)),
+            (SettlementStatus::Prepared, None),
+            (SettlementStatus::Uncertain, None),
+        ] {
+            assert_eq!(never_reached_chain(status), expected, "{status:?}");
+        }
+
+        let test_db = TestDb::new().await?;
+        let pool = test_db.pool.clone();
+        let parent = parent_note()?;
+        let parent_id = parent.id();
+        let tx_id = TransactionId::new(
+            Word::default(),
+            Word::default(),
+            Word::default(),
+            Word::default(),
+        );
+        let attempt = SettlementAttemptRow {
+            tx_id: tx_id.to_bytes().to_vec(),
+            tx_result: vec![1],
+            status: SettlementStatus::Proving.as_str().into(),
+        };
+        let attempt_for_write = attempt.clone();
+        let order_row = NewOrderRow::ingested(&parent, 1)?;
+        let input = SettlementInputRow {
+            tx_id: attempt.tx_id.clone(),
+            parent_note_id: parent_id.to_bytes().to_vec(),
+            child_note_id: None,
+            child_note_data: None,
+            fill_amount: None,
+        };
+        pool.write(move |conn| {
+            db::postgres_db::insert_orders_batch_tx(conn, &[order_row], 1)?;
+            db::postgres_db::prepare_settlement_tx(conn, &attempt_for_write, &[input], None)
+        })
+        .await?;
+        let settlement = PendingSettlement {
+            tx_id,
+            attempt,
+            parent_notes: vec![parent],
+            fills: Arc::default(),
+            child_notes: Vec::new(),
+            answer: None,
+            retry_at: None,
+            taken_at_ms: 0,
+        };
+
+        let cause = never_reached_chain(settlement.attempt.settlement_status()?)
+            .expect("a proving attempt never reached the chain");
+        let answer = release_answer(cause, settlement.answer.as_ref());
+        assert_eq!(answer, NodeAnswer::NotSent);
+        let released = || {
+            metrics::settlements_released()
+                .find(|(cause, _)| *cause == "not_sent")
+                .map_or(0, |(_, count)| count)
+        };
+        let before = released();
+        let adapter = chain(&settlement.parent_notes, false, false);
+        let (book_tx, mut book_rx) = mpsc::channel(1);
+        assert!(
+            release_rejected_settlement(&adapter, &pool, &settlement, &book_tx, cause, answer)
+                .await?
+        );
+        assert_eq!(released(), before + 1);
+        let parent_bytes = parent_id.to_bytes().to_vec();
+        let (status, unresolved) = pool
+            .read(move |conn| {
+                let status = orders::table
+                    .find(parent_bytes)
+                    .select(orders::status)
+                    .first::<String>(conn)?;
+                let unresolved = settlement_attempts::table.count().get_result::<i64>(conn)?;
+                Ok((status, unresolved))
+            })
+            .await?;
+        assert_eq!(status, "active");
+        assert_eq!(unresolved, 0);
+        assert_eq!(book_rx.try_recv()?.active.len(), 1);
+        Ok(())
     }
 
     #[test]

@@ -514,42 +514,15 @@ fn transition_attempt_status_tx(
 }
 
 /// The proof is done and the transaction is about to reach the node: the
-/// attempt leaves `proving`, and each maker input hears SettlementSubmitted.
-/// It must commit before the first submission, since startup releases a
-/// `proving` attempt as never sent. A repeated call changes nothing.
+/// attempt leaves `proving`. It must commit before the first submission,
+/// since startup releases a `proving` attempt as never sent. A repeated call
+/// changes nothing.
 pub fn mark_settlement_sent_tx(conn: &mut PgConnection, tx_id: &[u8]) -> DbResult<()> {
-    let changed = diesel::update(
-        settlement_attempts::table
-            .find(tx_id)
-            .filter(settlement_attempts::status.eq(SettlementStatus::Proving.as_str())),
-    )
-    .set(settlement_attempts::status.eq(SettlementStatus::Prepared.as_str()))
-    .execute(conn)?;
-    if changed == 0 {
-        // Already sent, or resolved or missing: the transition says which.
-        return transition_attempt_status_tx(
-            conn,
-            tx_id,
-            &[SettlementStatus::Proving],
-            SettlementStatus::Prepared,
-        );
-    }
-    let inputs: Vec<(SettlementInputRow, OrderRow)> = settlement_inputs::table
-        .inner_join(orders::table.on(settlement_inputs::parent_note_id.eq(orders::note_id)))
-        .filter(settlement_inputs::tx_id.eq(tx_id))
-        .order(settlement_inputs::parent_note_id.asc())
-        .select((SettlementInputRow::as_select(), OrderRow::as_select()))
-        .load(conn)?;
-    let report_inputs: Vec<_> = inputs
-        .iter()
-        .map(|(input, parent)| (input, parent))
-        .collect();
-    maker_db::report_settlement_tx(
+    transition_attempt_status_tx(
         conn,
         tx_id,
-        &report_inputs,
-        SettlementPhase::Submitted,
-        None,
+        &[SettlementStatus::Proving],
+        SettlementStatus::Prepared,
     )
 }
 

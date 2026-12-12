@@ -672,13 +672,6 @@ async fn a_maker_order_goes_live_after_its_note_lands_and_trades() -> Result<()>
                     })
                     .await
                     .context("no SettlementPending for the maker")?;
-                    let order_id = order.id().to_bytes();
-                    wait_for_event(&mut s.events, Duration::from_secs(60), |kind| {
-                        matches!(kind, proto::event_body::Kind::SettlementSubmitted(sent)
-                            if sent.note_id == order_id)
-                    })
-                    .await
-                    .context("no SettlementSubmitted for the maker")?;
                     s.prove_until_committed().await?;
                     let (status, lineage) = s.state(&order).await?;
                     ensure!(
@@ -1162,9 +1155,6 @@ async fn settling_loser(s: &mut Scenario) -> Result<()> {
                     let fill = pending.fill.as_ref().map_or(&[][..], |f| &f.note_id[..]);
                     format!("{} pending", name(fill))
                 }
-                Some(proto::event_body::Kind::SettlementSubmitted(sent)) => {
-                    format!("{} submitted", name(&sent.note_id))
-                }
                 Some(proto::event_body::Kind::SettlementResolved(resolved)) => {
                     let result = resolved.result.clone().unwrap_or_default();
                     format!(
@@ -1184,7 +1174,6 @@ async fn settling_loser(s: &mut Scenario) -> Result<()> {
         feed == [
             "ask Live \"\"",
             "ask pending",
-            "ask submitted",
             "bid Live \"\"",
             "ask resolved committed=true fill=true Cancelled \"self_trade_prevention\"",
         ],
@@ -1256,13 +1245,10 @@ async fn a_cancel_while_proving_reports_settling_and_the_fill_stands() -> Result
                     );
 
                     s.prover.set(Gate::Open);
-                    let order_id = order.id().to_bytes();
-                    wait_for_event(&mut s.events, Duration::from_secs(120), |kind| {
-                        matches!(kind, proto::event_body::Kind::SettlementSubmitted(sent)
-                            if sent.note_id == order_id)
+                    wait_for_submitted_settlement(&s.pg.url, Duration::from_secs(120), || {
+                        s.stopped()
                     })
-                    .await
-                    .context("no SettlementSubmitted after the proof")?;
+                    .await?;
                     let seen = s.prove_until_committed().await?;
                     let Some(proto::event_body::Kind::SettlementResolved(resolved)) = seen
                         .last()
@@ -1318,13 +1304,6 @@ async fn a_failed_proof_voids_the_settlement_at_once() -> Result<()> {
                     })
                     .await
                     .context("no SettlementResolved after the failed proof")?;
-                    ensure!(
-                        !seen.iter().any(|e| matches!(
-                            e.body.as_ref().and_then(|b| b.kind.as_ref()),
-                            Some(proto::event_body::Kind::SettlementSubmitted(_))
-                        )),
-                        "a settlement that was never sent reported SettlementSubmitted: {seen:?}"
-                    );
                     let Some(proto::event_body::Kind::SettlementResolved(resolved)) = seen
                         .last()
                         .and_then(|e| e.body.as_ref())
@@ -1351,12 +1330,16 @@ async fn a_failed_proof_voids_the_settlement_at_once() -> Result<()> {
                             s.state_of(note).await?
                         );
                     }
+                    // One failure, counted once: before submission, not as a
+                    // release too.
                     s.grew(
-                        "solver_settlements_released_total",
-                        "cause=\"not_sent\"",
+                        "solver_executor_failed_before_submit_total",
+                        "step=\"prove\"",
                         |d| d == 1.0,
                     )
                     .await?;
+                    s.grew("solver_settlements_released_total", "", |d| d == 0.0)
+                        .await?;
                     Ok(())
                 })
             },

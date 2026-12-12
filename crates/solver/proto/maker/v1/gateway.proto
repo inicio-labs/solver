@@ -38,8 +38,8 @@ service MakerGateway {
   rpc Heartbeat(HeartbeatRequest) returns (HeartbeatReply);
   // Page through this maker's live orders in the database: those eligible
   // for matching, and those that went live at accept and wait for their note
-  // to land. An order selected for building/proving can still appear here
-  // until its settlement reservation commits.
+  // to land. An order selected for a settlement can still appear here until
+  // its reservation commits, right after the transaction is built.
   rpc ListActiveMakerOrders(ListActiveMakerOrdersRequest) returns (ListActiveMakerOrdersReply);
 }
 
@@ -196,14 +196,12 @@ message MakerEvent {
   EventBody body = 5;
 }
 
-// ADR 0003's three events, and SettlementSubmitted (ADR 0010). A client
-// that does not know a kind sees a body without one and can skip it.
+// The V1 feed is frozen at these three events (ADR 0003).
 message EventBody {
   oneof kind {
     OrderStatus order_status = 1;
     SettlementPending settlement_pending = 2;
     SettlementResolved settlement_resolved = 3;
-    SettlementSubmitted settlement_submitted = 4;
   }
 }
 
@@ -259,26 +257,17 @@ message InputFill {
   bytes remainder_note_id = 8;
 }
 
-// A settlement transaction reserved this order and is being proved (a few
-// seconds; at most the solver's prover timeout, 45 s by default). Nothing is
-// filled until SettlementResolved says committed. If the proof fails, the
-// next event for this order is SettlementResolved with committed = false.
+// A settlement transaction reserved this order. The solver proves it (a few
+// seconds; at most its prover timeout, 45 s by default), then sends it.
+// Nothing is filled until SettlementResolved says committed. If the proof
+// fails, the next event for this order is SettlementResolved with
+// committed = false.
 message SettlementPending {
   bytes tx_id = 1;
   reserved 2;
   reserved "fills";
   // The intended fill for this order.
   InputFill fill = 3;
-}
-
-// The settlement's proof is done and its transaction is going to the node.
-// From here SettlementResolved can take until the transaction commits or
-// expires: at most 20 blocks after the solver started it. Sent once per order
-// in the settlement, after its SettlementPending.
-message SettlementSubmitted {
-  bytes tx_id = 1;
-  // Your order's note in this settlement (SettlementPending's fill.note_id).
-  bytes note_id = 2;
 }
 
 enum ResultingStatus {

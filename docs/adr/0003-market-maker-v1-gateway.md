@@ -132,7 +132,7 @@ Each command is independent: a successful cancellation remains applied if a subs
 
 #### Durable events
 
-The V1 feed is frozen at three events; V2 may extend it. (ADR 0010 adds a fourth, SettlementSubmitted, and moves the reservation before proving.) Maker-initiated commands have durable replies; the stream reports solver-discovered order and settlement changes:
+The V1 feed is frozen at three events; V2 may extend it. Maker-initiated commands have durable replies; the stream reports solver-discovered order and settlement changes:
 
 - **OrderStatus:** the order becomes Live, is rejected after an earlier Accepted response, or becomes unavailable because its note was verified spent elsewhere. Include order/version and reason. A confirmed remainder that becomes Live later uses this event; if the settlement result already reports it Live, do not repeat the transition.
 - **SettlementPending:** one event per order in a settlement transaction, written in the reservation's commit, once the recoverable transaction record is durable and broadcast can be attempted. It carries the transaction ID and the input note (version) and intended fill: payback amount, offered amount paid, remaining amounts and remainder note. Lineage appears only on the MakerEvent envelope; the transaction ID correlates orders settled together. The exact amounts give each input's price, so no separate clearing price is sent. Candidate selection, proving attempts and retries do not each produce events.

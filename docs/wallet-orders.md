@@ -14,11 +14,13 @@ chain, and the solver sees the spend.
    and asks its own node whether the note is in a block.
 4. It forwards the note over the **order link**, a connection the SOLVER opens
    to the quote host (like the book feed), and waits up to 5 s for the answer.
-5. The solver's link thread checks the note again and hands it to ingest's
-   door. Between two syncs (at most 8 orders per gap; the sync rhythm never
-   moves), ingest looks the note up on the node and checks its nullifier,
-   saves it without moving its sync cursor and puts it in the book. Nothing
-   is added to a client store.
+5. The solver's link thread checks the note again and hands it to the
+   wallet order door, which runs on its own thread with its own node
+   connection and serves one order at a time: it looks the note up on the
+   node and checks its nullifier, saves it without moving ingest's sync cursor
+   and puts it in the book. Nothing is added to a client store, and ingest's
+   syncs never wait for a wallet order (nor wallet orders for a sync). The
+   door's end, a panic included, stops the solver like any other thread.
 6. Later spends of every order, wallet orders and our private remainders
    included, are seen by the spend watch (docs/spend-watch.md), which follows
    each order's nullifier from the moment it is written.
@@ -133,7 +135,7 @@ Then, in order:
   without the secret origin header anyone can put their own CloudFront in
   front of the load balancer and skip our WAF; without the rate rule one
   client can hold all 64 request slots, drive the node lookups, and fill
-  ingest's door.
+  the solver's door.
 - Alert (`deploy/quote-host/alerts.yml`): `QuoteHostOrderLinkDown`
   (`quote_order_link_linked` 0 for a minute on the serving slot). The request counters of
   `/v1/orders` by status are on the dashboard, not alerted.

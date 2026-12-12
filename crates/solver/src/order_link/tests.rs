@@ -1,5 +1,5 @@
 //! The order link end to end on localhost: a quote host end, a solver link
-//! and a fake ingest door.
+//! and a fake wallet order door.
 
 use std::time::Duration;
 
@@ -91,7 +91,7 @@ async fn wait_linked(link: &OrderLink) {
 }
 
 #[tokio::test]
-async fn a_wallet_order_reaches_ingest_and_its_answer_comes_back() {
+async fn a_wallet_order_reaches_the_door_and_its_answer_comes_back() {
     let mut rig = rig(4).await;
     assert_eq!(rig.link.genesis(), Some(vec![9; 32]));
     assert_eq!(rig.link.solver_account(), Some(solver()));
@@ -119,7 +119,7 @@ async fn a_wallet_order_reaches_ingest_and_its_answer_comes_back() {
 }
 
 #[tokio::test]
-async fn junk_is_answered_by_the_link_and_never_reaches_ingest() {
+async fn junk_is_answered_by_the_link_and_never_reaches_the_door() {
     let mut rig = rig(4).await;
     let answer = rig
         .link

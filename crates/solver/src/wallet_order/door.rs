@@ -1,21 +1,26 @@
-//! The wallet order door on the solver side: what ingest does with one
-//! wallet order, served between two of its syncs with its client. A node
-//! lookup and a save; the spend watch follows the order from there.
+//! The wallet order door on the solver side: one wallet order at a time, on
+//! the door's own thread with its own node connection. A node lookup and a
+//! save; the spend watch follows the order from there.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
+use miden_client::rpc::NodeRpcClient;
 use miden_protocol::account::AccountId;
+use miden_protocol::block::BlockNumber;
 use miden_protocol::crypto::utils::Serializable;
-use miden_protocol::note::NoteId;
+use miden_protocol::note::{Note, NoteId};
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
 use super::check::{check_structure, pair_traded};
 use crate::db::{self, DbPool};
-use crate::ingest::{MidenClient, NoteState};
+use crate::ingest::ChainResult;
 use crate::types::{BookUpdate, OrderStatus, TokenId};
 
-/// One wallet order handed to ingest. `deadline` is when the sender stops
+/// One wallet order handed to the door. `deadline` is when the sender stops
 /// waiting; a request past it is dropped unanswered.
 #[derive(Debug)]
 pub struct DoorRequest {
@@ -34,7 +39,7 @@ pub enum Retry {
     PairNotTraded,
     /// The solver could not finish the request (node or database trouble).
     Unavailable,
-    /// Too many wallet orders are waiting for ingest.
+    /// Too many wallet orders are waiting for the door.
     Busy,
 }
 
@@ -56,19 +61,83 @@ pub enum DoorAnswer {
     },
 }
 
-/// What the door needs from ingest's world.
+/// Where a wallet order's note stands on chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoteState {
+    /// In a block and unspent.
+    Unspent,
+    /// Already spent on chain.
+    Spent,
+    /// The node has no block holding it yet.
+    NotInBlock,
+}
+
+/// The one node lookup the door makes.
+#[async_trait]
+pub trait DoorChain: Send + Sync {
+    /// Where each of `notes` stands on chain. Nothing is stored anywhere:
+    /// the spend watch follows every order's note once it is saved.
+    async fn note_states(&self, notes: &[Note]) -> ChainResult<HashMap<NoteId, NoteState>>;
+}
+
+#[async_trait]
+impl DoorChain for Arc<dyn NodeRpcClient> {
+    async fn note_states(&self, notes: &[Note]) -> ChainResult<HashMap<NoteId, NoteState>> {
+        let ids: Vec<NoteId> = notes.iter().map(Note::id).collect();
+        let mut in_block = HashSet::new();
+        for chunk in ids.chunks(miden_protocol::MAX_INPUT_NOTES_PER_TX) {
+            for fetched in self.get_notes_by_id(chunk).await? {
+                in_block.insert(fetched.id());
+            }
+        }
+        // Only notes in a block can be spent. GENESIS: an "ever spent?"
+        // check over the whole nullifier history.
+        let by_nullifier: HashMap<_, NoteId> = notes
+            .iter()
+            .filter(|note| in_block.contains(&note.id()))
+            .map(|note| (note.nullifier(), note.id()))
+            .collect();
+        let mut spent = HashSet::new();
+        let nullifiers: Vec<_> = by_nullifier.keys().copied().collect();
+        for chunk in nullifiers.chunks(miden_protocol::MAX_INPUT_NOTES_PER_TX) {
+            let heights = self
+                .get_nullifier_commit_heights(
+                    chunk.iter().copied().collect::<BTreeSet<_>>(),
+                    BlockNumber::GENESIS,
+                )
+                .await?;
+            for (nullifier, height) in heights {
+                if height.is_some() {
+                    spent.extend(by_nullifier.get(&nullifier).copied());
+                }
+            }
+        }
+        Ok(ids
+            .into_iter()
+            .map(|id| {
+                let state = if spent.contains(&id) {
+                    NoteState::Spent
+                } else if in_block.contains(&id) {
+                    NoteState::Unspent
+                } else {
+                    NoteState::NotInBlock
+                };
+                (id, state)
+            })
+            .collect())
+    }
+}
+
+/// What the door is handed at startup.
 pub struct Door {
     pub requests: mpsc::Receiver<DoorRequest>,
     /// Pairs the solver clears, as configured, either direction.
     pub traded: HashSet<(TokenId, TokenId)>,
 }
 
-/// Requests handled between two syncs at most: the sync deadline always wins.
-pub const MAX_PER_GAP: usize = 8;
-
-/// Handle one wallet order, on ingest's thread with ingest's client.
+/// Handle one wallet order.
 pub async fn handle(
-    client: &mut dyn MidenClient,
+    chain: &dyn DoorChain,
     pool: &DbPool,
     book_tx: &mpsc::Sender<BookUpdate>,
     solver_id: AccountId,
@@ -98,10 +167,7 @@ pub async fn handle(
     }
     // One lookup, nothing stored: the spend watch follows the order once
     // it is saved.
-    let states = match client
-        .note_states(std::slice::from_ref(&checked.note))
-        .await
-    {
+    let states = match chain.note_states(std::slice::from_ref(&checked.note)).await {
         Ok(states) => states,
         Err(error) => {
             tracing::warn!(%id, %error, "wallet order: node lookup failed");
@@ -150,4 +216,63 @@ pub fn answer_for(id: NoteId, status: &str) -> DoorAnswer {
     } else {
         DoorAnswer::Done(id)
     }
+}
+
+/// Serve wallet orders one at a time until `cancel`. A request whose sender
+/// stopped waiting is skipped: it already answered the wallet.
+pub async fn run(
+    chain: Arc<dyn DoorChain>,
+    mut door: Door,
+    pool: DbPool,
+    book_tx: mpsc::Sender<BookUpdate>,
+    solver_id: AccountId,
+    cancel: CancellationToken,
+) {
+    loop {
+        let request = tokio::select! {
+            _ = cancel.cancelled() => break,
+            request = door.requests.recv() => request,
+        };
+        let Some(request) = request else {
+            // Every sender is gone, so nothing more comes. Wait for the
+            // shutdown: the door's end would stop the solver.
+            cancel.cancelled().await;
+            break;
+        };
+        if request.deadline <= tokio::time::Instant::now() || request.reply.is_closed() {
+            continue;
+        }
+        let answer = handle(
+            chain.as_ref(),
+            &pool,
+            &book_tx,
+            solver_id,
+            &door.traded,
+            &request.note,
+        )
+        .await;
+        let _ = request.reply.send(answer);
+    }
+    tracing::info!("wallet order door cancelled, shutting down");
+}
+
+/// Spawn the door on its own thread with its own node connection. Its end,
+/// a panic included, stops the solver ([`crate::start::spawn_client_thread`]).
+pub(crate) fn spawn_door_thread(
+    factory: Arc<dyn crate::client_factory::ClientFactory>,
+    door: Door,
+    pool: DbPool,
+    book_tx: mpsc::Sender<BookUpdate>,
+    solver_id: AccountId,
+    cancel: CancellationToken,
+) -> anyhow::Result<(std::thread::JoinHandle<()>, crate::start::ClientReady)> {
+    use anyhow::Context;
+    let task_cancel = cancel.clone();
+    crate::start::spawn_client_thread("wallet-door", cancel, move || async move {
+        let rpc = factory.rpc().context("build wallet door rpc")?;
+        let chain: Arc<dyn DoorChain> = Arc::new(rpc);
+        let task =
+            tokio::task::spawn_local(run(chain, door, pool, book_tx, solver_id, task_cancel));
+        Ok(vec![("wallet-door", task)])
+    })
 }

@@ -326,7 +326,6 @@ pub async fn spawn_ingest_tasks(
     last_sync_unix_seconds: Arc<AtomicU64>,
     solver_id: miden_protocol::account::AccountId,
     clearing_bootstrap: oneshot::Sender<matcher::ClearingBootstrap>,
-    door: Option<crate::wallet_order::door::Door>,
 ) -> Result<crate::start::ClientTasks> {
     // Subscribe to all registered token pairs (uses the ingest client).
     subscribe_all_pairs(&db_pool, &mut *adapter.lock().await).await?;
@@ -374,7 +373,6 @@ pub async fn spawn_ingest_tasks(
             cancel,
             last_sync_unix_seconds,
             solver_id,
-            door,
         )
         .await;
     });

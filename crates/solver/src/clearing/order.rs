@@ -138,29 +138,16 @@ impl Order {
         price: BatchPrice,
         fee_ppm: u32,
     ) -> Result<Option<MatchOrder<'_>>, ClearingError> {
-        let offered = self.offered_asset();
-        let requested = self.requested_asset();
-        let Some((comparison_units, payment_units)) = eligible_units(
+        MatchOrder::prepare(
+            Some(self),
+            self.id(),
+            self.offered_asset(),
+            self.requested_asset(),
+            self.pswap.storage().min_fill_step(),
             side,
             price,
             fee_ppm,
-            offered.amount().as_u64(),
-            requested.amount().as_u64(),
-        )?
-        else {
-            return Ok(None);
-        };
-
-        let fill_scale = FillScale::new(comparison_units, payment_units);
-        let comparison_fills =
-            fill_scale.fill_interval(self.pswap.storage().min_fill_step(), requested.amount())?;
-
-        Ok(Some(MatchOrder {
-            order: self,
-            side,
-            fill_scale,
-            comparison_fills,
-        }))
+        )
     }
 
     /// Carry the verified fill and shared original note to the executor.
@@ -294,21 +281,99 @@ impl FillScale {
     }
 }
 
+/// An order as clearing reads it: its amounts, its smallest fill, and its
+/// fill range at the batch price. The matcher's come from book orders (and
+/// keep the note for settlement); the price API's swap quotes build them
+/// from the quote book's numbers ([`MatchOrder::for_quote`]) and run the
+/// same clearing on them.
 #[derive(Clone, Debug)]
 pub(crate) struct MatchOrder<'a> {
-    order: &'a Order,
+    /// The book order; `None` for an order the price API built.
+    order: Option<&'a Order>,
+    id: NoteId,
+    offered: FungibleAsset,
+    requested: FungibleAsset,
     side: OrderSide,
     fill_scale: FillScale,
     comparison_fills: FillInterval,
 }
 
+impl<'a> MatchOrder<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn prepare(
+        order: Option<&'a Order>,
+        id: NoteId,
+        offered: FungibleAsset,
+        requested: FungibleAsset,
+        min_fill_step: AssetAmount,
+        side: OrderSide,
+        price: BatchPrice,
+        fee_ppm: u32,
+    ) -> Result<Option<Self>, ClearingError> {
+        let Some((comparison_units, payment_units)) = eligible_units(
+            side,
+            price,
+            fee_ppm,
+            offered.amount().as_u64(),
+            requested.amount().as_u64(),
+        )?
+        else {
+            return Ok(None);
+        };
+
+        let fill_scale = FillScale::new(comparison_units, payment_units);
+        let comparison_fills = fill_scale.fill_interval(min_fill_step, requested.amount())?;
+
+        Ok(Some(Self {
+            order,
+            id,
+            offered,
+            requested,
+            side,
+            fill_scale,
+            comparison_fills,
+        }))
+    }
+
+    /// An order from the quote book's numbers, prepared as
+    /// [`Order::prepare_if_eligible`] prepares a book order; `None` when it
+    /// is not eligible at `price`. `id` only tells orders apart in the
+    /// clearing result.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_quote(
+        id: NoteId,
+        offered: FungibleAsset,
+        requested: FungibleAsset,
+        min_fill_step: AssetAmount,
+        side: OrderSide,
+        price: BatchPrice,
+        fee_ppm: u32,
+    ) -> Result<Option<MatchOrder<'static>>, ClearingError> {
+        MatchOrder::prepare(
+            None,
+            id,
+            offered,
+            requested,
+            min_fill_step,
+            side,
+            price,
+            fee_ppm,
+        )
+    }
+}
+
 impl MatchOrder<'_> {
-    pub(crate) fn order(&self) -> &Order {
+    /// The book order; `None` for an order the price API built.
+    pub(crate) fn order(&self) -> Option<&Order> {
         self.order
     }
 
+    pub(crate) fn id(&self) -> NoteId {
+        self.id
+    }
+
     pub(crate) fn offered_amount(&self) -> AssetAmount {
-        self.order.offered_asset().amount()
+        self.offered.amount()
     }
 
     pub(crate) fn side(&self) -> OrderSide {
@@ -317,6 +382,24 @@ impl MatchOrder<'_> {
 
     pub(crate) fn fill_interval(&self) -> FillInterval {
         self.comparison_fills
+    }
+
+    /// What the note gives out for `payment`: the PSWAP note's own rule for a
+    /// book order, [`pswap_payout`] for one the price API built.
+    fn payout(&self, payment: u64) -> Result<u64, ClearingError> {
+        match self.order {
+            Some(order) => order
+                .pswap
+                .calculate_offered_for_requested(payment)
+                .map_err(|_| {
+                    ClearingError::InternalInvariant("protocol payout calculation failed")
+                }),
+            None => pswap_payout(
+                self.offered.amount().as_u64(),
+                self.requested.amount().as_u64(),
+                payment,
+            ),
+        }
     }
 
     /// The smallest comparison fill, at least `current`, at which this note
@@ -335,8 +418,8 @@ impl MatchOrder<'_> {
         release_needed: u64,
         fee_ppm: u32,
     ) -> Result<Option<U256>, ClearingError> {
-        let offered = self.order.offered_asset().amount().as_u64();
-        let requested = self.order.requested_asset().amount().as_u64();
+        let offered = self.offered.amount().as_u64();
+        let requested = self.requested.amount().as_u64();
         if release_needed > offered {
             return Ok(None);
         }
@@ -369,8 +452,7 @@ impl MatchOrder<'_> {
             return Ok(None);
         }
 
-        let offered = self.order.offered_asset();
-        let requested = self.order.requested_asset();
+        let (offered, requested) = (self.offered, self.requested);
         let (payment_amount, protocol_fee_target) =
             if comparison_fill == self.comparison_fills.maximum {
                 let fee = full_fill_fee(comparison_fill, requested.amount(), fee_ppm)?;
@@ -381,21 +463,36 @@ impl MatchOrder<'_> {
                     U256::ZERO,
                 )
             };
-        let release_amount = self
-            .order
-            .pswap
-            .calculate_offered_for_requested(payment_amount.as_u64())
-            .map_err(|_| ClearingError::InternalInvariant("protocol payout calculation failed"))?;
+        let release_amount = self.payout(payment_amount.as_u64())?;
         let payment = FungibleAsset::new(requested.faucet_id(), payment_amount.as_u64())?;
         let release = FungibleAsset::new(offered.faucet_id(), release_amount)?;
         Ok(Some(OrderExecution {
-            order_id: self.order.id(),
+            order_id: self.id,
             comparison_fill,
             payment,
             release,
             protocol_fee_target,
         }))
     }
+}
+
+/// What a PSWAP note offering `offered` for `requested` gives out for
+/// `payment`: `floor(offered * payment / max(payment, requested))`, the
+/// note's `calculate_offered_for_requested` (pinned to it by a test).
+pub(crate) fn pswap_payout(
+    offered: u64,
+    requested: u64,
+    payment: u64,
+) -> Result<u64, ClearingError> {
+    let reference = payment.max(requested);
+    if reference == 0 {
+        return Err(ClearingError::InternalInvariant(
+            "payout of an order requesting nothing",
+        ));
+    }
+    let amount = u64::try_from(u128::from(offered) * u128::from(payment) / u128::from(reference))
+        .map_err(|_| ClearingError::ArithmeticOverflow)?;
+    Ok(AssetAmount::new(amount)?.as_u64())
 }
 
 #[cfg(test)]

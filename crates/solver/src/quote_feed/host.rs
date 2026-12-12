@@ -23,7 +23,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::sync::{run_sync, FeedHealth, SyncConfig, SyncOutputs};
-use crate::matching::types::SwapBookSnapshot;
+use crate::matching::types::QuoteBook;
 use crate::order_link::host::OrderLink;
 use crate::price::PriceSnapshot;
 use crate::price_api::{self, Freshness, PriceApiConfig, PriceApiState, QuoteContext, QuoteInputs};
@@ -274,7 +274,7 @@ pub fn host_parts(config: &HostConfig) -> Result<HostParts> {
     process_start_time();
     let health = Arc::new(FeedHealth::new(&config.sync()));
     let (prices, prices_rx) = watch::channel(Arc::new(PriceSnapshot::default()));
-    let (book, book_rx) = watch::channel(Arc::new(SwapBookSnapshot::default()));
+    let (book, book_rx) = watch::channel(Arc::new(QuoteBook::default()));
     let (remembered, remembered_rx) = watch::channel(Arc::new(RememberedPrices::new()));
     let (stats, stats_rx) = watch::channel(Arc::new(SettlementStats::default()));
     let (context, context_rx) = watch::channel(Arc::new(QuoteContext::empty()));

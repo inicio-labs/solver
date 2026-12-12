@@ -169,7 +169,7 @@ async fn the_host_answers_only_from_a_synced_feed() {
     ));
     let (_prices_tx, prices_rx) = watch::channel(prices);
     let (_stats_tx, stats_rx) = watch::channel(Arc::new(SettlementStats::default()));
-    let (book, _) = watch::channel(Arc::new(SwapBookSnapshot::default()));
+    let (book, _) = watch::channel(Arc::new(crate::matching::types::QuoteBook::default()));
     let (remembered, _) = watch::channel(Arc::new(RememberedPrices::new()));
     let solver = CancellationToken::new();
     let _stop_solver = solver.clone().drop_guard();

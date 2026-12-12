@@ -64,7 +64,7 @@ use tower_http::timeout::TimeoutLayer;
 
 use crate::clearing::{BatchPrice, OrderSide};
 use crate::db::postgres_models::RegisteredTokenRow;
-use crate::matching::types::{BookLevel, SwapBookSnapshot};
+use crate::matching::types::{BookLevel, QuoteBook, SwapBookSnapshot};
 use crate::price::PricePrecision;
 use crate::price::{MarketPlan, OrderMarket, PriceSnapshot, PriceUnavailable, Valued};
 use crate::swap_eta::{
@@ -239,8 +239,9 @@ pub struct PriceApiState {
     freshness: Freshness,
     max_batch: usize,
     // ── swap-eta ──
-    /// The matcher's resting levels, from the quote feed's copy (read lock-free).
-    book_rx: watch::Receiver<Arc<SwapBookSnapshot>>,
+    /// The matcher's resting levels and queues, from the quote feed's copy
+    /// (read lock-free).
+    book_rx: watch::Receiver<Arc<QuoteBook>>,
     /// Each pair's last makers' price, from the quote feed's copy; published
     /// just before the book it was found in.
     remembered_rx: watch::Receiver<Arc<RememberedPrices>>,
@@ -262,7 +263,7 @@ const MAX_WAITERS: usize = 256;
 #[derive(Clone)]
 pub struct QuoteInputs {
     pub prices: watch::Receiver<Arc<PriceSnapshot>>,
-    pub book: watch::Receiver<Arc<SwapBookSnapshot>>,
+    pub book: watch::Receiver<Arc<QuoteBook>>,
     pub remembered: watch::Receiver<Arc<RememberedPrices>>,
     pub stats: watch::Receiver<Arc<SettlementStats>>,
 }
@@ -873,7 +874,7 @@ async fn get_pair_price(
     let price = quote_price(
         &market,
         fee_ppm,
-        &book,
+        &book.levels,
         Some(&remembered),
         (a, b),
         Probe::Reference,
@@ -975,7 +976,6 @@ fn swap_eta_answer(
     let (verdict, market_price, expected, fill, unpriced) = match market {
         Ok(market) => {
             let cannot_price = |error| ApiError::BadAmount(format!("cannot price: {error}"));
-            let levels = |pair| book.get(&pair).map_or(&[][..], Vec::as_slice);
             // The batch price with this order in the book (ADR 0007); the
             // order is judged at it, as the matcher would clear it, on the
             // live book only: no remembered price, so a re-check after a
@@ -983,18 +983,21 @@ fn swap_eta_answer(
             let price = quote_price(
                 &market,
                 terms.fee_ppm,
-                &book,
+                &book.levels,
                 None,
                 (a, b),
                 Probe::Order(order),
             );
+            // The order cleared with the pair's live orders as one tick
+            // clears them, every order's minimum fill included.
             let verdict = judge(
                 market.side,
                 price,
                 terms,
                 order,
-                levels((a, b)),
-                levels((b, a)),
+                (a, b),
+                book.queue((a, b)),
+                book.queue((b, a)),
             )
             .map_err(cannot_price)?;
             let expected = whole_price(&market, price)
@@ -1117,6 +1120,7 @@ async fn get_swap_eta_v1(
     let best = state
         .book_rx
         .borrow()
+        .levels
         .get(&(b, a))
         .and_then(|levels| levels.first().copied());
     let can_fill = eval_can_fill(offered_amount, requested_amount, best);

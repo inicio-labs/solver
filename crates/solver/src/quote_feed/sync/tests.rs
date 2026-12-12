@@ -76,7 +76,7 @@ fn config() -> SyncConfig {
 struct Host {
     address: std::net::SocketAddr,
     health: Arc<FeedHealth>,
-    book: watch::Receiver<Arc<SwapBookSnapshot>>,
+    book: watch::Receiver<Arc<crate::matching::types::QuoteBook>>,
     context: watch::Receiver<Arc<QuoteContext>>,
     cancel: CancellationToken,
 }
@@ -92,7 +92,7 @@ async fn host(config: SyncConfig) -> Host {
     let address = listener.local_addr().unwrap();
     let health = Arc::new(FeedHealth::new(&config));
     let (prices, _) = watch::channel(Arc::new(PriceSnapshot::default()));
-    let (book, book_rx) = watch::channel(Arc::new(SwapBookSnapshot::default()));
+    let (book, book_rx) = watch::channel(Arc::new(crate::matching::types::QuoteBook::default()));
     let (remembered, _) = watch::channel(Arc::new(RememberedPrices::new()));
     let (stats, _) = watch::channel(Arc::new(SettlementStats::default()));
     let (context, context_rx) = watch::channel(Arc::new(QuoteContext::empty()));
@@ -201,8 +201,9 @@ async fn connect(host: &Host) -> TcpStream {
     TcpStream::connect(host.address).await.unwrap()
 }
 
-fn volume(book: &SwapBookSnapshot) -> u64 {
-    book.get(&pair())
+fn volume(book: &crate::matching::types::QuoteBook) -> u64 {
+    book.levels
+        .get(&pair())
         .map_or(0, |levels| levels.iter().map(|level| level.volume).sum())
 }
 
@@ -433,7 +434,7 @@ async fn a_copy_follows_the_solvers_writer_over_tcp() {
     let mut matcher = BookFeed::new(batches_tx);
     let (_prices_tx, prices_rx) = watch::channel(prices());
     let (_stats_tx, stats_rx) = watch::channel(Arc::new(SettlementStats::default()));
-    let (book, _) = watch::channel(Arc::new(SwapBookSnapshot::default()));
+    let (book, _) = watch::channel(Arc::new(crate::matching::types::QuoteBook::default()));
     let (remembered, _) = watch::channel(Arc::new(RememberedPrices::new()));
     crate::quote_feed::source::spawn_feed_thread(
         Some(crate::quote_feed::source::Sending {

@@ -210,3 +210,28 @@ pub struct BookLevel {
 /// The live book as the price API sees it: per directed `(offered, requested)`
 /// pair, every level, best first (see [`crate::book_feed::BookCopy`]).
 pub type SwapBookSnapshot = std::collections::HashMap<(TokenId, TokenId), Vec<BookLevel>>;
+
+/// One live order as the price API's swap quotes read it: its own amounts
+/// and smallest fill (requested units, 0 for none).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueuedOrder {
+    pub offered: Amount,
+    pub requested: Amount,
+    pub min_fill_step: Amount,
+}
+
+/// The live book as the price API reads it: each directed pair's price
+/// levels, and its orders one by one in the matcher's queue order (rate,
+/// then priority), for swap quotes that clear the pair as the matcher does.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QuoteBook {
+    pub levels: SwapBookSnapshot,
+    pub queues: std::collections::HashMap<(TokenId, TokenId), Vec<QueuedOrder>>,
+}
+
+impl QuoteBook {
+    /// `pair`'s orders, best first.
+    pub fn queue(&self, pair: (TokenId, TokenId)) -> &[QueuedOrder] {
+        self.queues.get(&pair).map_or(&[][..], Vec::as_slice)
+    }
+}

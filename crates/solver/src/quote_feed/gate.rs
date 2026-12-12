@@ -31,7 +31,7 @@ use tokio_util::sync::CancellationToken;
 use super::source::{self, Session};
 use super::wire::Context;
 use crate::book_feed::{BookEntry, BookFeed};
-use crate::matching::types::{RateKey, SwapBookSnapshot};
+use crate::matching::types::{QuoteBook, RateKey};
 use crate::price::{AssetCode, MarketPlan, PriceSnapshot};
 use crate::price_api::AnswerTerms;
 use crate::swap_eta::{RememberedPrices, SettlementStats};
@@ -354,7 +354,7 @@ async fn run(scenario: &Scenario, secs: u64, binary: Option<&str>) -> Report {
     ));
     let (_prices_tx, prices_rx) = watch::channel(prices);
     let (_stats_tx, stats_rx) = watch::channel(Arc::new(SettlementStats::default()));
-    let (book, book_rx) = watch::channel(Arc::new(SwapBookSnapshot::default()));
+    let (book, book_rx) = watch::channel(Arc::new(QuoteBook::default()));
     let (remembered, _) = watch::channel(Arc::new(RememberedPrices::new()));
     let cancel = CancellationToken::new();
     let session = session();
@@ -385,8 +385,9 @@ async fn run(scenario: &Scenario, secs: u64, binary: Option<&str>) -> Report {
 
     // Markers on the other side of the pair: how long until a step is in
     // the in-process copy.
-    let marker_volume = |book: &SwapBookSnapshot| -> u64 {
-        book.get(&(b, a))
+    let marker_volume = |book: &QuoteBook| -> u64 {
+        book.levels
+            .get(&(b, a))
             .map_or(0, |levels| levels.iter().map(|level| level.volume).sum())
     };
     let cpu_before = cpu_time();
@@ -704,7 +705,7 @@ async fn a_writer_that_panics_is_restarted_and_reconnects() {
     ));
     let (_prices_tx, prices_rx) = watch::channel(prices);
     let (_stats_tx, stats_rx) = watch::channel(Arc::new(SettlementStats::default()));
-    let (book, _) = watch::channel(Arc::new(SwapBookSnapshot::default()));
+    let (book, _) = watch::channel(Arc::new(QuoteBook::default()));
     let (remembered, _) = watch::channel(Arc::new(RememberedPrices::new()));
     let cancel = CancellationToken::new();
     let session = session();

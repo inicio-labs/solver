@@ -26,7 +26,7 @@ use super::sync::{FeedHealth, Phase, Resync, SyncConfig, SyncLoop, SyncOutputs};
 use super::wire::{self, Context, Decoder};
 use crate::book_feed::{BookEntry, BookFeed, Pair};
 use crate::db::postgres_models::RegisteredTokenRow;
-use crate::matching::types::{RateKey, SwapBookSnapshot};
+use crate::matching::types::{QuoteBook, RateKey};
 use crate::price::{
     AssetCode, ClearingMarket, MarketPlan, PairRules, PriceSnapshot, Quote, Symbol, SymbolQuote,
 };
@@ -135,7 +135,7 @@ fn note(seed: u64) -> NoteId {
 struct QuoteSide {
     sync: SyncLoop,
     health: Arc<FeedHealth>,
-    book: watch::Receiver<Arc<SwapBookSnapshot>>,
+    book: watch::Receiver<Arc<QuoteBook>>,
     prices: watch::Receiver<Arc<PriceSnapshot>>,
     remembered: watch::Receiver<Arc<RememberedPrices>>,
     stats: watch::Receiver<Arc<SettlementStats>>,
@@ -194,7 +194,7 @@ fn quote_host(stale: Duration) -> QuoteSide {
     };
     let health = Arc::new(FeedHealth::new(&config));
     let (prices, prices_rx) = watch::channel(Arc::new(PriceSnapshot::default()));
-    let (book, book_rx) = watch::channel(Arc::new(SwapBookSnapshot::default()));
+    let (book, book_rx) = watch::channel(Arc::new(QuoteBook::default()));
     let (remembered, remembered_rx) = watch::channel(Arc::new(RememberedPrices::new()));
     let (stats, stats_rx) = watch::channel(Arc::new(SettlementStats::default()));
     let (context, _) = watch::channel(Arc::new(crate::price_api::QuoteContext::empty()));
@@ -389,8 +389,8 @@ fn model(seed: u64) -> (HashMap<&'static str, usize>, u64) {
     let mut state = FeedState::new(Arc::clone(&prices), Arc::clone(&stats));
     let mut hello = session(epoch, epoch).hello();
     // Every book the solver published, by session and seq.
-    let mut history: HashMap<((u64, u64), u64), SwapBookSnapshot> = HashMap::new();
-    history.insert(((epoch, epoch), 0), SwapBookSnapshot::default());
+    let mut history: HashMap<((u64, u64), u64), QuoteBook> = HashMap::new();
+    history.insert(((epoch, epoch), 0), QuoteBook::default());
     let mut link: Option<Link> = None;
     // Frames of connections the host has closed or a newer one replaced,
     // still on their way (their readers had queued them).
@@ -428,7 +428,7 @@ fn model(seed: u64) -> (HashMap<&'static str, usize>, u64) {
             book = book.restarted();
             state = FeedState::new(Arc::clone(&prices), Arc::clone(&stats));
             hello = session(epoch, epoch).hello();
-            history.insert(((epoch, epoch), 0), SwapBookSnapshot::default());
+            history.insert(((epoch, epoch), 0), QuoteBook::default());
             if let Some(old) = link.take() {
                 stale.extend(
                     old.in_flight
@@ -444,7 +444,7 @@ fn model(seed: u64) -> (HashMap<&'static str, usize>, u64) {
             0,
             tokio::time::Instant::now(),
         );
-        history.insert(((epoch, epoch), state.seq()), state.book().snapshot());
+        history.insert(((epoch, epoch), state.seq()), state.book().quote_book());
         // The oracle is the matcher's book, not the feed state.
         assert_eq!(
             fields(state.book().entries()),
@@ -577,7 +577,7 @@ fn model(seed: u64) -> (HashMap<&'static str, usize>, u64) {
     assert!(quote.health.refused(Refused::NoHello) < 10);
     assert_eq!(quote.health.phase(), Phase::Synced);
     assert!(quote.health.fresh());
-    assert_eq!(**quote.book.borrow(), state.book().snapshot());
+    assert_eq!(**quote.book.borrow(), state.book().quote_book());
     // And the rest of the feed: prices, remembered prices, settlement times.
     let now = start + rounds / 10;
     assert_eq!(
@@ -640,7 +640,7 @@ async fn the_quote_host_answers_as_the_solver_does() {
     let mut state = FeedState::new(Arc::clone(&prices), Arc::clone(&stats));
     let (prices_tx, prices_rx) = watch::channel(Arc::clone(&prices));
     let (stats_tx, stats_rx) = watch::channel(Arc::clone(&stats));
-    let (book_tx, book_rx) = watch::channel(Arc::new(SwapBookSnapshot::default()));
+    let (book_tx, book_rx) = watch::channel(Arc::new(QuoteBook::default()));
     let (remembered_tx, remembered_rx) = watch::channel(Arc::new(RememberedPrices::new()));
     let solver_api = TestServer::new(build_app(
         PriceApiState::new(
@@ -1008,7 +1008,7 @@ async fn hostile_quote_hosts_do_not_slow_the_in_process_copy() {
     matcher.flush();
     let (_prices_tx, prices_rx) = watch::channel(prices());
     let (_stats_tx, stats_rx) = watch::channel(Arc::new(SettlementStats::default()));
-    let (book, mut book_rx) = watch::channel(Arc::new(SwapBookSnapshot::default()));
+    let (book, mut book_rx) = watch::channel(Arc::new(QuoteBook::default()));
     let (remembered, _) = watch::channel(Arc::new(RememberedPrices::new()));
     let cancel = CancellationToken::new();
     super::source::spawn_feed_thread(
@@ -1047,6 +1047,7 @@ async fn hostile_quote_hosts_do_not_slow_the_in_process_copy() {
         loop {
             let held: u64 = book_rx
                 .borrow_and_update()
+                .levels
                 .get(&(b, a))
                 .map_or(0, |levels| levels.iter().map(|level| level.volume).sum());
             if held >= total {
@@ -1063,6 +1064,7 @@ async fn hostile_quote_hosts_do_not_slow_the_in_process_copy() {
     cancel.cancel();
     let sold: u64 = book_rx
         .borrow()
+        .levels
         .get(&(a, b))
         .map_or(0, |levels| levels.iter().map(|level| level.volume).sum());
     assert_eq!(

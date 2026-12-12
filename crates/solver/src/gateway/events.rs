@@ -32,6 +32,7 @@ pub fn append_event_tx(
     let kind = match body.kind {
         Some(event_body::Kind::OrderStatus(_)) => EventKind::OrderStatus,
         Some(event_body::Kind::SettlementPending(_)) => EventKind::SettlementPending,
+        Some(event_body::Kind::SettlementSubmitted(_)) => EventKind::SettlementSubmitted,
         Some(event_body::Kind::SettlementResolved(_)) => EventKind::SettlementResolved,
         None => return Err(DbError::Corrupt("maker event has no body")),
     };

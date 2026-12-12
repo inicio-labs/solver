@@ -338,8 +338,11 @@ pub fn persist_door_order_tx(conn: &mut PgConnection, note: &Note) -> DbResult<B
     Ok(update)
 }
 
-/// Reserve all parents after proof, before submission. A missing or consumed
-/// parent rolls back the attempt row and every other parent transition.
+/// Reserve all parents after execution, before the proof: a maker's cancel
+/// during proving then reports its order as settling. The attempt starts in
+/// `proving`; [`mark_settlement_sent_tx`] moves it on once the proof is done.
+/// A missing or consumed parent rolls back the attempt row and every other
+/// parent transition.
 pub fn prepare_settlement_tx(
     conn: &mut PgConnection,
     attempt: &SettlementAttemptRow,
@@ -350,7 +353,7 @@ pub fn prepare_settlement_tx(
         return Err(SettlementError::NoInputs.into());
     }
     // The executor builds `attempt` and `inputs` from one executed transaction
-    // (`SettlementAttemptRow::prepared`, `BatchComponents::settlement_inputs`),
+    // (`SettlementAttemptRow::proving`, `BatchComponents::settlement_inputs`),
     // so their IDs and child fields agree by construction.
     let mut parent_ids: Vec<_> = inputs
         .iter()
@@ -448,7 +451,7 @@ pub fn prepare_settlement_tx(
     tracing::info!(
         tx_id = %hex::encode(&attempt.tx_id),
         parents = changed,
-        status = "prepared",
+        status = "proving",
         "persisted settlement reservation"
     );
     Ok(())
@@ -508,6 +511,46 @@ fn transition_attempt_status_tx(
         }),
         None => Err(DbError::MissingAttempt(to)),
     }
+}
+
+/// The proof is done and the transaction is about to reach the node: the
+/// attempt leaves `proving`, and each maker input hears SettlementSubmitted.
+/// It must commit before the first submission, since startup releases a
+/// `proving` attempt as never sent. A repeated call changes nothing.
+pub fn mark_settlement_sent_tx(conn: &mut PgConnection, tx_id: &[u8]) -> DbResult<()> {
+    let changed = diesel::update(
+        settlement_attempts::table
+            .find(tx_id)
+            .filter(settlement_attempts::status.eq(SettlementStatus::Proving.as_str())),
+    )
+    .set(settlement_attempts::status.eq(SettlementStatus::Prepared.as_str()))
+    .execute(conn)?;
+    if changed == 0 {
+        // Already sent, or resolved or missing: the transition says which.
+        return transition_attempt_status_tx(
+            conn,
+            tx_id,
+            &[SettlementStatus::Proving],
+            SettlementStatus::Prepared,
+        );
+    }
+    let inputs: Vec<(SettlementInputRow, OrderRow)> = settlement_inputs::table
+        .inner_join(orders::table.on(settlement_inputs::parent_note_id.eq(orders::note_id)))
+        .filter(settlement_inputs::tx_id.eq(tx_id))
+        .order(settlement_inputs::parent_note_id.asc())
+        .select((SettlementInputRow::as_select(), OrderRow::as_select()))
+        .load(conn)?;
+    let report_inputs: Vec<_> = inputs
+        .iter()
+        .map(|(input, parent)| (input, parent))
+        .collect();
+    maker_db::report_settlement_tx(
+        conn,
+        tx_id,
+        &report_inputs,
+        SettlementPhase::Submitted,
+        None,
+    )
 }
 
 pub fn mark_settlement_uncertain_tx(conn: &mut PgConnection, tx_id: &[u8]) -> DbResult<()> {

@@ -78,7 +78,7 @@ maker cancel <lineage-hex>     # printed by `quote`
 maker reclaim <lineage-hex>    # the order's current note: the original, or the latest remainder after partial fills
 ```
 
-**5. After a fill,** `maker events` shows `SettlementPending` and `SettlementResolved`. Then `maker claim` consumes the payback note and `maker balance` shows the tokens.
+**5. After a fill,** `maker events` shows `SettlementPending`, `SettlementSubmitted` and `SettlementResolved`. Then `maker claim` consumes the payback note and `maker balance` shows the tokens.
 
 `maker events --follow` stays connected and reconnects from the saved cursor. `maker help` lists every command.
 

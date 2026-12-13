@@ -11,6 +11,7 @@
 
 pub mod maker;
 pub mod node_like;
+pub mod prover;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -117,14 +118,29 @@ pub async fn build_test_client(
     keystore_dir: PathBuf,
     store_path: PathBuf,
 ) -> Result<Client<FilesystemKeyStore>> {
+    build_test_client_with_prover(rpc, keystore_dir, store_path, None).await
+}
+
+/// [`build_test_client`] proving with `prover` instead of the default local
+/// prover.
+pub async fn build_test_client_with_prover(
+    rpc: Arc<dyn NodeRpcClient>,
+    keystore_dir: PathBuf,
+    store_path: PathBuf,
+    prover: Option<Arc<dyn miden_client::transaction::TransactionProver + Send + Sync>>,
+) -> Result<Client<FilesystemKeyStore>> {
     let keystore = Arc::new(
         FilesystemKeyStore::new(keystore_dir)
             .map_err(|e| anyhow!("FilesystemKeyStore::new: {e}"))?,
     );
-    let mut client = ClientBuilder::new()
+    let mut builder = ClientBuilder::new()
         .rpc(rpc)
         .sqlite_store(store_path)
-        .authenticator(keystore)
+        .authenticator(keystore);
+    if let Some(prover) = prover {
+        builder = builder.prover(prover);
+    }
+    let mut client = builder
         .build()
         .await
         .map_err(|e| anyhow!("ClientBuilder::build: {e}"))?;
@@ -277,10 +293,13 @@ where
             use solver::db::postgres_schema::settlement_attempts;
 
             let mut conn = solver::db::postgres_migrations::connect(&url)?;
-            // A prepared attempt is written only after proving, immediately
+            // An attempt leaves `proving` only after its proof, immediately
             // before submission; it cannot be confirmed (and deleted) until
             // the test advances the mock chain.
-            let count: i64 = settlement_attempts::table.count().get_result(&mut conn)?;
+            let count: i64 = settlement_attempts::table
+                .filter(settlement_attempts::status.ne("proving"))
+                .count()
+                .get_result(&mut conn)?;
             Ok(count > 0)
         })
         .await??;

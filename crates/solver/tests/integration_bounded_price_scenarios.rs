@@ -321,11 +321,13 @@ impl Qa {
         self.wait_active(active).await
     }
 
-    /// Wait until at least `count` orders are active, then a moment for the
-    /// price API's mirror of the book.
+    /// Wait until at least `count` orders have gone live, then a moment for
+    /// the price API's mirror of the book. A matched order counts too: it is
+    /// reserved (`settling`) as soon as its settlement is executed, so a
+    /// matching pair may never be seen active together.
     async fn wait_active(&self, count: i64) -> Result<()> {
         let started = Instant::now();
-        while common::count_orders(&self.pg.url, "active").await < count {
+        while self.went_live().await? < count {
             if self.solver_stopped() {
                 bail!("solver stopped before {count} orders went live");
             }
@@ -391,12 +393,32 @@ impl Qa {
         .await
     }
 
+    /// Orders active, reserved by a settlement, or filled.
+    async fn went_live(&self) -> Result<i64> {
+        let url = self.pg.url.clone();
+        tokio::task::spawn_blocking(move || -> Result<i64> {
+            use solver::db::postgres_schema::orders;
+            let mut conn = solver::db::postgres_migrations::connect(&url)?;
+            Ok(orders::table
+                .filter(orders::status.eq_any(["active", "settling", "executed"]))
+                .count()
+                .get_result(&mut conn)?)
+        })
+        .await?
+    }
+
+    /// Settlements sent to the node and not yet resolved. One still being
+    /// proved is left out: proving blocks meanwhile would age it toward its
+    /// expiry before it is even sent.
     async fn attempts(&self) -> Result<i64> {
         let url = self.pg.url.clone();
         tokio::task::spawn_blocking(move || -> Result<i64> {
             use solver::db::postgres_schema::settlement_attempts;
             let mut conn = solver::db::postgres_migrations::connect(&url)?;
-            Ok(settlement_attempts::table.count().get_result(&mut conn)?)
+            Ok(settlement_attempts::table
+                .filter(settlement_attempts::status.ne("proving"))
+                .count()
+                .get_result(&mut conn)?)
         })
         .await?
     }

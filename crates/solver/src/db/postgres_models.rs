@@ -23,6 +23,8 @@ use crate::types::{BookOrder, Order, OrderId, OrderKeys, TokenId};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr, strum::EnumString)]
 #[strum(serialize_all = "snake_case")]
 pub enum SettlementStatus {
+    /// Reserved, its proof under way: it has not reached the node.
+    Proving,
     /// Proven and reserved; may be (re)submitted.
     Prepared,
     /// A resubmission was rejected but the first copy may have landed: do
@@ -195,11 +197,12 @@ pub struct SettlementAttemptRow {
 }
 
 impl SettlementAttemptRow {
-    pub fn prepared(result: &TransactionResult) -> Self {
+    /// A new attempt, reserved before its proof.
+    pub fn proving(result: &TransactionResult) -> Self {
         Self {
             tx_id: result.id().to_bytes(),
             tx_result: result.to_bytes(),
-            status: SettlementStatus::Prepared.as_str().to_owned(),
+            status: SettlementStatus::Proving.as_str().to_owned(),
         }
     }
 

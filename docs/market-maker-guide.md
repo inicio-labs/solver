@@ -51,7 +51,7 @@ The feed carries three kinds of event. [Section 8](#8-events-what-you-receive-an
 | Event | Meaning |
 |---|---|
 | `OrderStatus` | Your submitted order went `LIVE`, became `UNAVAILABLE` because its note was spent outside the solver, or was `CANCELLED` by [self-trade prevention](#12-self-trade-prevention) or because its note never arrived ([live at accept](#13-orders-live-at-accept)). |
-| `SettlementPending` | We reserved your order for a settlement transaction. Nothing is filled yet. |
+| `SettlementPending` | We reserved your order for a settlement transaction; we prove it, then send it. Nothing is filled yet. |
 | `SettlementResolved` | That transaction committed on chain (a fill) or was voided (no fill). |
 
 ---
@@ -99,6 +99,7 @@ sequenceDiagram
     S-->>MM: event: OrderStatus LIVE
     Note over S: your order is matched and reserved
     S-->>MM: event: SettlementPending (tx_id, intended fill)
+    Note over S: we prove the transaction
     S->>C: settlement transaction
     C-->>S: committed in block N
     S-->>MM: event: SettlementResolved (committed, actual fill)
@@ -428,7 +429,7 @@ To cancel **both** directions instead, send `CancelAll` with `market.faucetA = E
 This applies to both `CancelOrder` and `CancelAll`.
 
 - **It stops new matches.** Once you have the reply, no new settlement reserves any order the cancel covers.
-- **It doesn't stop a settlement already in flight.** `settling` counts your covered orders that were already reserved and may still fill. It is a count of orders, not a token amount. Their `SettlementPending` events may already be in your feed or still on the way; keep following them to their `SettlementResolved`.
+- **It doesn't stop a settlement already in flight.** `settling` counts your covered orders that were already reserved and may still fill, whether we are still proving the settlement or have sent it. It is a count of orders, not a token amount. Their `SettlementPending` events may already be in your feed or still on the way; keep following them to their `SettlementResolved`.
 - **It doesn't touch your note on chain.** Your funds stay in the note until it is consumed or you reclaim it ([section 10](#10-settlement-accounting)). Only someone who has your note's details can consume it. Even `settling = 0` doesn't mean your funds are back.
 - **It produces no event of its own.** Record the cancel reply and its scope in your own state. An order cancelled before it went live never gets a `LIVE` event. A later `SettlementResolved` can report an order's result as `CANCELLED`.
 
@@ -612,7 +613,7 @@ stateDiagram-v2
 |---|---|
 | Accepted → Live | We found your exact note committed and unspent on chain, and no cancel covers it. With [live at accept](#13-orders-live-at-accept) on, an order goes live when we accept it. |
 | Accepted → Never went live | The note was spent before it went live (`UNAVAILABLE`). |
-| Live → Reserved | We matched your order and reserved it for a settlement transaction. |
+| Live → Reserved | We matched your order and reserved it for a settlement transaction. We prove it, then send it; the order stays reserved through both. |
 | Live → Spent elsewhere | The note was spent outside the solver, for example you reclaimed it. |
 | Reserved → Filled | The transaction committed and nothing is left. |
 | Reserved → Live | The transaction committed a partial fill and your remainder (a new note) is live, or the transaction was voided and your order is back. |
@@ -690,9 +691,10 @@ flowchart LR
     class e ev
 ```
 
-- **Sent:** once for each of your orders in the transaction, when the reservation is written, before the transaction is broadcast.
+- **Sent:** once for each of your orders in the transaction, when the reservation is written, before we prove the transaction and send it. The proof usually takes a few seconds; it is given up after the prover timeout (45 seconds by default).
 - **Carries:** `tx_id` and `fill`, the **intended** fill (an `InputFill`, [section 10](#10-settlement-accounting)).
 - **You do:** count the order as exposure in flight. Don't book anything yet; wait for the `SettlementResolved` with the same `tx_id`. For one `tx_id`, the committed fill is the same as the fill announced here. A cancel sent now can't stop this settlement; its reply counts the order in `settling`.
+- **How long:** every settlement resolves within its validity window, 20 blocks (about a minute) from when we built it, just before this event, plus the time we take to see that block. If you time out a settlement, wait about 90 seconds from this event. If the proof fails, the voided `SettlementResolved` follows at once.
 
 #### `SettlementResolved` · committed
 
@@ -716,7 +718,7 @@ flowchart LR
     class e ev
 ```
 
-- **Sent:** once for each of your orders in the transaction, when we know it will never commit (for example, its validity window passed before it was included in a block).
+- **Sent:** once for each of your orders in the transaction, when we know it will never commit: its proof failed (then at once), the node refused it, or its validity window passed before it was included in a block.
 - **Carries:** `tx_id`, `committed = false` and `result`. There is no `fill`: nothing was filled.
 - **You do:** release the exposure. `result` says whether your order is back (`LIVE`), cancelled (`CANCELLED`, with its `reason`) or was spent elsewhere (`SPENT_ELSEWHERE`).
 

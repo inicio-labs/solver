@@ -38,8 +38,8 @@ service MakerGateway {
   rpc Heartbeat(HeartbeatRequest) returns (HeartbeatReply);
   // Page through this maker's live orders in the database: those eligible
   // for matching, and those that went live at accept and wait for their note
-  // to land. An order selected for building/proving can still appear here
-  // until its settlement reservation commits.
+  // to land. An order selected for a settlement can still appear here until
+  // its reservation commits, right after the transaction is built.
   rpc ListActiveMakerOrders(ListActiveMakerOrdersRequest) returns (ListActiveMakerOrdersReply);
 }
 
@@ -257,8 +257,11 @@ message InputFill {
   bytes remainder_note_id = 8;
 }
 
-// A settlement transaction reserved this order and may be
-// broadcast. Nothing is filled until SettlementResolved says committed.
+// A settlement transaction reserved this order. The solver proves it (a few
+// seconds; at most its prover timeout, 45 s by default), then sends it.
+// Nothing is filled until SettlementResolved says committed. If the proof
+// fails, the next event for this order is SettlementResolved with
+// committed = false.
 message SettlementPending {
   bytes tx_id = 1;
   reserved 2;

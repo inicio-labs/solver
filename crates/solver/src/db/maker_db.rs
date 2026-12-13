@@ -1409,7 +1409,7 @@ pub fn report_spent_tx(conn: &mut PgConnection, note_ids: &[Vec<u8>]) -> DbResul
 /// Where a settlement stands when it is reported to makers.
 #[derive(Debug, Clone, Copy)]
 pub enum SettlementPhase {
-    /// Reserved and recorded; it may be broadcast.
+    /// Reserved and recorded; it is being proved, then broadcast.
     Pending,
     /// Our transaction is verified committed in `block`, consumed by
     /// `consumer` (the solver account).
@@ -1861,12 +1861,13 @@ mod tests {
     use super::*;
     use crate::db::postgres_db::{
         confirm_settlement_update_tx, finish_discarded_settlement_tx, insert_orders_batch_tx,
-        live_book_update_tx, load_live_orders_tx, prepare_settlement_tx, test_consumer, NodeAnswer,
+        live_book_update_tx, load_live_orders_tx, mark_settlement_sent_tx, prepare_settlement_tx,
+        test_consumer, NodeAnswer,
     };
     use crate::db::postgres_migrations;
     use crate::db::postgres_models::{NewOrderRow, SettlementAttemptRow, SettlementInputRow};
     use crate::db::postgres_schema::live_orders;
-    use crate::db::postgres_test::{fill, maker, prepare, revert_after, TestSchema};
+    use crate::db::postgres_test::{fill, maker, prepare, prepare_as, revert_after, TestSchema};
     use crate::maker::MakerTag;
 
     /// The migration that adds the maker tables.
@@ -2993,6 +2994,90 @@ mod tests {
             (result.status(), result.reason.as_str()),
             (proto::ResultingStatus::Cancelled, MAKER_CANCEL)
         );
+        Ok(())
+    }
+
+    /// A settlement is reserved before its proof: a cancel meanwhile counts
+    /// the order as settling. Marking it sent writes no event: makers hear
+    /// SettlementPending, then SettlementResolved. A void before that is a
+    /// plain void.
+    #[test]
+    #[ignore = "requires SOLVER_TEST_DATABASE_URL and a local PostgreSQL service"]
+    fn a_settlement_is_reserved_while_proving_and_sent_silently() -> Result<()> {
+        let mut fixture = TestSchema::migrated()?;
+        let conn = &mut fixture.conn;
+        let (alpha, beta) = (maker(conn, "alpha")?, maker(conn, "beta")?);
+        let (quote, other, public) = (note(1), note(2), note(3));
+        run(conn, alpha, "s1", 1, submit(&quote))?;
+        run(conn, beta, "s1", 1, submit(&other))?;
+        ingest(conn, &[&quote, &other, &public])?;
+        let rows = [
+            fill(1, &quote, 40).0,
+            fill(1, &other, 100).0,
+            fill(1, &public, 100).0,
+        ];
+        prepare_as(conn, 1, &rows, "proving")?;
+        let lineage_id = OrderKeys::from_note(&quote)?.lineage_id;
+        let (reply, _) = run(
+            conn,
+            alpha,
+            "x2",
+            2,
+            MakerCommand::CancelOrder { lineage_id },
+        )?;
+        assert_eq!(
+            reply,
+            CommandReply::Committed(CommandResult::Stopped { settling: 1 }),
+            "a cancel while proving counts the order as settling"
+        );
+
+        for _ in 0..2 {
+            conn.transaction::<_, DbError, _>(|conn| mark_settlement_sent_tx(conn, &[1; 32]))?;
+        }
+        use crate::db::postgres_schema::settlement_attempts;
+        let status: String = settlement_attempts::table
+            .find(vec![1_u8; 32])
+            .select(settlement_attempts::status)
+            .first(conn)?;
+        assert_eq!(status, "prepared");
+        for maker_id in [alpha, beta] {
+            let events = settlement_events(conn, maker_id)?;
+            assert_eq!(events.len(), 1, "only SettlementPending: {events:?}");
+            assert!(matches!(
+                events[0],
+                proto::event_body::Kind::SettlementPending(_)
+            ));
+        }
+
+        // Never sent: voided straight from proving.
+        let next = note(4);
+        run(conn, beta, "s2", 2, submit(&next))?;
+        ingest(conn, &[&next])?;
+        prepare_as(conn, 2, &[fill(2, &next, 40).0], "proving")?;
+        conn.transaction::<_, DbError, _>(|conn| {
+            finish_discarded_settlement_tx(conn, &[2; 32], &HashSet::new(), &NodeAnswer::NotSent)
+        })?;
+        let events = settlement_events(conn, beta)?;
+        assert_eq!(
+            events.len(),
+            3,
+            "pending and void for the second: {events:?}"
+        );
+        assert!(matches!(
+            events[1],
+            proto::event_body::Kind::SettlementPending(_)
+        ));
+        let report = resolved(&events[2]);
+        assert!(!report.committed);
+        assert_eq!(
+            report.result.as_ref().unwrap().status(),
+            proto::ResultingStatus::Live
+        );
+
+        // A resolved or missing attempt is not marked sent.
+        assert!(conn
+            .transaction::<_, DbError, _>(|conn| mark_settlement_sent_tx(conn, &[2; 32]))
+            .is_err());
         Ok(())
     }
 

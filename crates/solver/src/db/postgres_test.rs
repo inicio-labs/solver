@@ -140,10 +140,21 @@ pub fn prepare(
     tx: u8,
     inputs: &[super::postgres_models::SettlementInputRow],
 ) -> Result<()> {
+    prepare_as(conn, tx, inputs, "prepared")
+}
+
+/// [`prepare`], with the attempt in `status`: `proving` for one whose proof
+/// is under way.
+pub fn prepare_as(
+    conn: &mut PgConnection,
+    tx: u8,
+    inputs: &[super::postgres_models::SettlementInputRow],
+    status: &str,
+) -> Result<()> {
     let attempt = super::postgres_models::SettlementAttemptRow {
         tx_id: vec![tx; 32],
         tx_result: vec![tx],
-        status: "prepared".into(),
+        status: status.into(),
     };
     conn.transaction::<_, super::DbError, _>(|conn| {
         super::postgres_db::prepare_settlement_tx(conn, &attempt, inputs, None)

@@ -537,9 +537,18 @@ and stops with `failed to deserialize data from the store`. Every other record
 of what the node reports, so delete that one row and the client fetches them again
 on its first sync.
 
+The remote prover (`[rpc] prover_endpoint`) must run 0.19 too. The executor sends it
+the transaction inputs, which carry the reference block header, and that header holds
+the network's validator set. A prover built on 0.17 refuses a quorum smaller than the
+validator count, so it fails every request against current mainnet blocks with
+`quorum is 2 but must equal the validator count of 3`, even once the solver syncs.
+
 Do this once, with the solver stopped, before the first start on 0.19:
 
 ```bash
+# 0. Confirm the prover endpoint runs 0.19, and run one settlement on testnet
+#    through the same prover_endpoint.
+
 # 1. Stop the solver (Ctrl-C or the service manager; in-flight work drains).
 
 # 2. Back up the client stores, with their -wal/-shm files if present.
@@ -556,7 +565,8 @@ for store in "$EXECUTOR" "$INGEST" "$INGEST.maker.sqlite3"; do
     "DELETE FROM settings WHERE scope = 0 AND name = 'rpc_limits';"
 done
 
-# 4. Start the 0.19 binary and check it is synced (step 6 above).
+# 4. Start the 0.19 binary, check it is synced (step 6 above), and that the
+#    first settlement confirms (`batch executed successfully` in the log).
 ```
 
 If step 3 is skipped, the solver does not start: the executor or ingest client

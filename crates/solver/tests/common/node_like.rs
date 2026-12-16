@@ -39,7 +39,7 @@ use miden_protocol::transaction::{ProvenTransaction, TransactionId};
 use miden_protocol::vm::ExecutionProof;
 use miden_protocol::Word;
 
-/// A code-2 refusal in the shape miden-client 0.17.5 reports for a node's
+/// A code-2 refusal in the shape miden-client reports for a node's
 /// mempool conflicts. The text matches what a local node 0.18.0 sent
 /// (`tests/fixtures/node-0.18-refusals.json`): `{:?}` of the note IDs, hex
 /// nullifiers.
@@ -316,6 +316,16 @@ impl NodeRpcClient for NodeLikeRpc {
             .await
     }
 
+    async fn sync_chain_mmr_v2(
+        &self,
+        current_block_height: BlockNumber,
+        upper_bound: SyncTarget,
+    ) -> Result<ChainMmrInfo, RpcError> {
+        self.inner
+            .sync_chain_mmr_v2(current_block_height, upper_bound)
+            .await
+    }
+
     async fn get_account_details(
         &self,
         account_id: AccountId,
@@ -357,10 +367,9 @@ impl NodeRpcClient for NodeLikeRpc {
 
     async fn get_account(
         &self,
-        account_id: AccountId,
         request: GetAccountRequest,
     ) -> Result<(BlockNumber, AccountProof), RpcError> {
-        self.inner.get_account(account_id, request).await
+        self.inner.get_account(request).await
     }
 
     async fn register_account(

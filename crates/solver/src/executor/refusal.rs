@@ -3,7 +3,7 @@
 //! book, or out of it until their note is in a block.
 //!
 //! The node reports a state conflict (code 2) as text. These markers match
-//! node 0.17.0 to 0.18.2 (`block-producer/src/errors.rs`); a node that words
+//! node 0.17.0 to 0.18.4 (`block-producer/src/errors.rs`); a node that words
 //! them differently makes every unconfirmed order wait, which is safe, and
 //! shows up as `unreadable` or `unknown_notes_unmatched` in `/metrics`.
 
@@ -110,7 +110,7 @@ mod tests {
     }
 
     /// The node's report of a state conflict: its top error, then the cause,
-    /// as node 0.17.6 and 0.18.0 word them (`block-producer/src/errors.rs`),
+    /// as node 0.17.6 to 0.18.4 word them (`block-producer/src/errors.rs`),
     /// written out here rather than taken from the parser's constants.
     fn report(cause: &str) -> String {
         format!("transaction conflicts with current mempool state\ncaused by: {cause}")

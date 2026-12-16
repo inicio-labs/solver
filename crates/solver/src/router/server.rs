@@ -183,7 +183,7 @@ impl RouterState {
         // Saturating: an unpaired deregister must not underflow to usize::MAX.
         let _ = self
             .conn_count
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(1)));
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(1)));
         self.republish(); // drop this DEX's quotes immediately
     }
 }

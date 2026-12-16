@@ -526,3 +526,39 @@ The solver now watches its configured pairs, matches crossing orders, and
 settles them on-chain. Watch progress with `RUST_LOG=solver=info` (look for
 `ingested PSWAP orders`, `matcher produced batch`, `batch executed successfully`).
 Shut down with Ctrl-C (graceful: in-flight work drains before exit).
+
+### Upgrading from Miden 0.17 (one-time)
+
+The solver runs miden-client 0.19. A client store written by 0.17 does not open
+in 0.18 or later: the client caches the node's RPC limits in the store's
+`settings` table, and 0.18 added a field to that value. The client reads it first
+and stops with `failed to deserialize data from the store`. Every other record
+(accounts, notes, transactions) reads as it is. The cached limits are only a copy
+of what the node reports, so delete that one row and the client fetches them again
+on its first sync.
+
+Do this once, with the solver stopped, before the first start on 0.19:
+
+```bash
+# 1. Stop the solver (Ctrl-C or the service manager; in-flight work drains).
+
+# 2. Back up the client stores, with their -wal/-shm files if present.
+#    EXECUTOR = [solver] executor_store_path, INGEST = [solver] ingest_store_path.
+#    The maker store, "$INGEST.maker.sqlite3", exists only if the maker gateway runs.
+for store in "$EXECUTOR" "$INGEST" "$INGEST.maker.sqlite3"; do
+  [ -f "$store" ] && cp -p "$store"* /path/to/backup/
+done
+
+# 3. Delete the cached RPC limits in each store (needs the sqlite3 CLI,
+#    e.g. `apt-get install sqlite3`).
+for store in "$EXECUTOR" "$INGEST" "$INGEST.maker.sqlite3"; do
+  [ -f "$store" ] && sqlite3 "$store" \
+    "DELETE FROM settings WHERE scope = 0 AND name = 'rpc_limits';"
+done
+
+# 4. Start the 0.19 binary and check it is synced (step 6 above).
+```
+
+If step 3 is skipped, the solver does not start: the executor or ingest client
+fails with `failed to deserialize data from the store`. Stop it, run step 3, and
+start it again. No PostgreSQL migration is needed.

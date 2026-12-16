@@ -1,6 +1,6 @@
 //! Against a real local Miden node 0.18 (ADR 0008, plan item 8 and the
 //! "local node" tests): the node behaviour live at accept relies on, checked
-//! with the client the solver uses (miden-client 0.17.5).
+//! with the client the solver uses (the `miden-client` pinned in Cargo.toml).
 //!
 //! Start the node's local network first (`make local-network-up` in a
 //! checkout of github.com/0xMiden/node at v0.18.0). The tests read:
@@ -233,7 +233,7 @@ fn merge_fixture(key: &str, value: serde_json::Value) -> Result<()> {
         Err(error) => return Err(error.into()),
     };
     fixture["node"] = serde_json::json!("0.18.0 (local network, commit 076f4db)");
-    fixture["client"] = serde_json::json!("miden-client 0.17.5");
+    fixture["client"] = serde_json::json!("miden-client 0.19.1");
     fixture[key] = value;
     std::fs::write(&path, serde_json::to_string_pretty(&fixture)? + "\n")?;
     println!("updated {}", path.display());

@@ -129,10 +129,12 @@ sequenceDiagram
 
 ### Compatible Miden SDK versions
 
-- `miden-client` 0.17.5
-- `miden-protocol` and `miden-standards` 0.17.1
+- `miden-client` 0.19.1
+- `miden-protocol` and `miden-standards` 0.19.0
 
-Client releases before 0.17.3 cannot consume USDCX, the testnet's fee token. 0.17.5 also rejects TLS certificates from the compromised eMudhra CAs ([RUSTSEC-2026-0382](https://rustsec.org/advisories/RUSTSEC-2026-0382.html)).
+Client releases before 0.19 cannot sync a network that has changed its validator set, and mainnet (Cedar) and testnet have. The PSWAP note script is the same in 0.17, 0.18 and 0.19, so orders created with an older client are still matched.
+
+A client store written by 0.17 does not open in 0.18 or later until its cached RPC limits are removed: delete the row with `scope = 0` and `name = 'rpc_limits'` from the store's `settings` table (the client fetches the limits again on its next sync).
 
 Your note serialization and PSWAP behaviour must match these versions. Check with us before you upgrade.
 

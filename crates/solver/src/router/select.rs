@@ -10,7 +10,8 @@
 //! first). That is exactly the shape a future uniform-price batch clearing wants;
 //! see [`match_pair`].
 
-use crate::matching::types::{Amount, DexId, Order, OrderId, TokenId};
+use super::{DexId, Order};
+use crate::types::{Amount, OrderId, TokenId};
 use std::collections::HashMap;
 
 /// A pair as the NOTE orients it: `(offered_token, requested_token)`.
@@ -157,7 +158,7 @@ mod tests {
         NoteId::try_from_hex(&format!("0x{seed:064x}")).unwrap()
     }
     fn order(id: u64, ot: TokenId, offered: Amount, rt: TokenId, requested: Amount) -> Order {
-        Order { id: nid(id), offered_token: ot, requested_token: rt, offered, requested, requested_remaining: requested }
+        Order { id: nid(id), offered_token: ot, requested_token: rt, offered, requested }
     }
     fn quote(dex: DexId, pair: Pair, supply: Amount, demand: Amount) -> Quote {
         Quote { dex, pair, supply, demand, expires_at: u64::MAX }

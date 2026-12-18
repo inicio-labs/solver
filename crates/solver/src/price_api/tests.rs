@@ -16,8 +16,9 @@ use tokio::sync::watch;
 
 use super::{build_app, AnswerTerms, PriceApiConfig, PriceApiState, QuoteInputs};
 use crate::book_feed::{BookEntry, BookFeed, OrderState};
+use crate::book_feed::{BookLevel, QueuedOrder, QuoteBook, SwapBookSnapshot};
+use crate::clearing::RateKey;
 use crate::db::postgres_models::RegisteredTokenRow;
-use crate::matching::types::{BookLevel, QueuedOrder, QuoteBook, RateKey, SwapBookSnapshot};
 use crate::price::test_support::{asset, btc, eth, market, usdt};
 use crate::price::{MarketPlan, PairRules, PriceSnapshot};
 use crate::swap_eta::{RememberedPrices, SettlementStats};

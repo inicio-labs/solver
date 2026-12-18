@@ -192,7 +192,7 @@ impl ClearingBook {
     pub(crate) fn routing_orders(
         &self,
         quotes: &crate::router::QuotesSnapshot,
-    ) -> HashMap<crate::router::Pair, Vec<crate::matching::types::Order>> {
+    ) -> HashMap<crate::router::Pair, Vec<crate::router::Order>> {
         quotes
             .keys()
             .filter_map(|pair| {
@@ -205,13 +205,12 @@ impl ClearingBook {
                     .map(|order| {
                         let offered = order.offered_asset();
                         let requested = order.requested_asset();
-                        crate::matching::types::Order {
+                        crate::router::Order {
                             id: order.id(),
                             offered_token: offered.faucet_id(),
                             requested_token: requested.faucet_id(),
                             offered: offered.amount().as_u64(),
                             requested: requested.amount().as_u64(),
-                            requested_remaining: requested.amount().as_u64(),
                         }
                     })
                     .collect();
@@ -359,8 +358,8 @@ impl ClearingBook {
     /// Every non-empty directed pair's levels, best first, read straight from
     /// the index: the reference the book copy must match.
     #[cfg(test)]
-    pub(super) fn levels(&self) -> crate::matching::types::SwapBookSnapshot {
-        use crate::matching::types::BookLevel;
+    pub(super) fn levels(&self) -> crate::book_feed::SwapBookSnapshot {
+        use crate::book_feed::BookLevel;
 
         self.pairs
             .iter()

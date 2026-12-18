@@ -6,7 +6,7 @@ use miden_protocol::testing::account_id::{
 
 use super::*;
 use crate::book_feed::{BookEntry, Pair};
-use crate::matching::types::RateKey;
+use crate::clearing::RateKey;
 use crate::quote_feed::wire::Decoder;
 
 fn pair() -> Pair {

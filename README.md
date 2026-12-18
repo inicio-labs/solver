@@ -452,14 +452,14 @@ GET /readyz
 ## Testing
 
 ```bash
-cargo test -p solver               # unit + integration + adversarial proptest
+cargo test -p solver               # unit tests (integration tests are #[ignore]d; see CI)
 SOLVER_TEST_DATABASE_URL='postgresql://…' cargo test -p solver --lib -- --ignored --test-threads=2
 cargo test -p consume-script       # MASM script compiles + behaves
 ```
-- **Adversarial fuzzing:** `crates/solver/src/matching/tests/test_proptest_adversarial.rs`
-  (proptest) checks the matcher never makes the solver lose funds and never
-  panics on arbitrary amounts. See the assessment in
-  [docs/security/pentest-2026-06-19.md](docs/security/pentest-2026-06-19.md).
+- **Random books:** `crates/solver/src/clearing/matching/tests/rounding_props.rs`
+  clears 2,000 seeded random books and checks every plan: the solver never pays
+  out more than the notes release, and every fill stays inside its order's
+  limits.
 - **Price-query API** (`crates/solver/src/price_api/tests.rs`, `axum-test`):
   end-to-end cases, in memory (the API reads no database):
   `cargo test -p solver price_api` —

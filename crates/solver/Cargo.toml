@@ -3,10 +3,6 @@ name = "solver"
 version = "0.1.0"
 edition = "2021"
 
-[features]
-default = []
-testing = []
-
 [dependencies]
 consume-script = { path = "../consume-script" }
 # Shared RFQ wire protocol with external fillers. Depend on it for the protocol
@@ -90,7 +86,7 @@ mock-binance = { path = "../mock-binance", default-features = false }
 # Surfaces the solver's tracing logs in integration tests (e.g. the executor's
 # exact failure assertion) under `--nocapture`.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
-# Adversarial property-based fuzzing of the matching math (pentest).
+# Property tests of the router's note selection.
 proptest = "1"
 # gRPC client for the maker gateway tests.
 tonic = { version = "0.14", default-features = false, features = ["channel"] }

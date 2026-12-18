@@ -13,8 +13,43 @@ use crate::types::{now_unix, BookOrder, FilledNote, UnixSecs};
 use super::config::PPM_DENOMINATOR;
 use super::math::{checked_mul, mul_div_ceil, mul_div_floor, ppm_floor, to_asset_amount};
 use super::types::{BatchPrice, ClearingError, InvalidOrderReason, OrderExecution};
-use crate::matching::types::RateKey;
 use crate::types::TokenId;
+
+/// An order's price, compared exactly by cross-multiplication: no floating
+/// point, no precision loss. Rate = requested / offered; a lower rate is a
+/// more generous order. The live book's index key (see [`OrderKey`]).
+#[derive(Clone, Copy, Debug)]
+pub struct RateKey {
+    pub requested: u64,
+    pub offered: u64,
+}
+
+impl RateKey {
+    pub fn new(requested: u64, offered: u64) -> Self {
+        Self { requested, offered }
+    }
+}
+
+impl PartialEq for RateKey {
+    fn eq(&self, other: &Self) -> bool {
+        (self.requested as u128) * (other.offered as u128)
+            == (other.requested as u128) * (self.offered as u128)
+    }
+}
+impl Eq for RateKey {}
+
+impl PartialOrd for RateKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for RateKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let lhs = self.requested as u128 * other.offered as u128;
+        let rhs = other.requested as u128 * self.offered as u128;
+        lhs.cmp(&rhs)
+    }
+}
 
 /// Orders sort by exact rate first, then by their original FIFO sequence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

@@ -23,11 +23,45 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use miden_protocol::note::NoteId;
 use tokio::sync::mpsc;
 
-use crate::clearing::Order;
-use crate::matching::types::{
-    Amount, BookLevel, QueuedOrder, QuoteBook, RateKey, SwapBookSnapshot,
-};
-use crate::types::TokenId;
+use crate::clearing::{Order, RateKey};
+use crate::types::{Amount, TokenId};
+
+/// One price level of a directed pair: the summed offered `volume` of the
+/// active orders resting at exactly `rate`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BookLevel {
+    pub rate: RateKey,
+    pub volume: Amount,
+}
+
+/// The live book as the price API sees it: per directed `(offered, requested)`
+/// pair, every level, best first (see [`BookCopy`]).
+pub type SwapBookSnapshot = HashMap<(TokenId, TokenId), Vec<BookLevel>>;
+
+/// One live order as the price API's swap quotes read it: its own amounts
+/// and smallest fill (requested units, 0 for none).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueuedOrder {
+    pub offered: Amount,
+    pub requested: Amount,
+    pub min_fill_step: Amount,
+}
+
+/// The live book as the price API reads it: each directed pair's price
+/// levels, and its orders one by one in the matcher's queue order (rate,
+/// then priority), for swap quotes that clear the pair as the matcher does.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QuoteBook {
+    pub levels: SwapBookSnapshot,
+    pub queues: HashMap<(TokenId, TokenId), Vec<QueuedOrder>>,
+}
+
+impl QuoteBook {
+    /// `pair`'s orders, best first.
+    pub fn queue(&self, pair: (TokenId, TokenId)) -> &[QueuedOrder] {
+        self.queues.get(&pair).map_or(&[][..], Vec::as_slice)
+    }
+}
 
 /// A directed pair: what an order offers, what it requests.
 pub(crate) type Pair = (TokenId, TokenId);

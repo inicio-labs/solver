@@ -17,8 +17,23 @@ pub use routing::Routing;
 pub use select::{select_notes, Pair, Pick, Quote, Rate};
 pub use server::{spawn_router_thread, RouterConfig};
 
-use crate::matching::types::{Amount, DexId, OrderId};
+use crate::types::{Amount, OrderId, TokenId};
 use std::collections::HashMap;
+
+/// Identifier for an external DEX connection (assigned by the router).
+pub type DexId = u64;
+
+/// One unmatched note offered to the DEXes: its pair and its amounts.
+#[derive(Debug, Clone)]
+pub struct Order {
+    pub id: OrderId,
+    pub offered_token: TokenId,
+    pub requested_token: TokenId,
+    /// Total offered amount.
+    pub offered: Amount,
+    /// Total requested amount.
+    pub requested: Amount,
+}
 
 /// Latest standing quotes from all connected DEXes, **grouped by pair** and each
 /// list sorted by rate (`supply/demand`) descending — most generous first.

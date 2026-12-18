@@ -23,7 +23,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::sync::{run_sync, FeedHealth, SyncConfig, SyncOutputs};
-use crate::matching::types::QuoteBook;
+use crate::book_feed::QuoteBook;
 use crate::order_link::host::OrderLink;
 use crate::price::PriceSnapshot;
 use crate::price_api::{self, Freshness, PriceApiConfig, PriceApiState, QuoteContext, QuoteInputs};

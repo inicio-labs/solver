@@ -23,11 +23,11 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::LocalSet;
 use tokio_util::sync::CancellationToken;
 
+use crate::book_feed::QuoteBook;
 use crate::client_factory::ClientFactory;
 use crate::config::SolverConfig;
 use crate::db;
 use crate::matcher::ClearingRuntime;
-use crate::matching::types::QuoteBook;
 use crate::pipeline::{self, PipelineConfig};
 use crate::price::{spawn_price_feed_thread, FeedMetrics};
 use crate::swap_eta::RememberedPrices;

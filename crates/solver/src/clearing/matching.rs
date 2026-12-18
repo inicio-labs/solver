@@ -386,7 +386,7 @@ mod tests {
     use std::sync::Arc;
 
     use crate::clearing::PairAmounts;
-    use crate::matching::types::RateKey;
+    use crate::clearing::RateKey;
     use crate::types::BookOrder;
 
     fn assets() -> (AccountId, AccountId) {

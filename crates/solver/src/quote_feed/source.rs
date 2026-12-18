@@ -33,8 +33,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::proto::{self, frame::Kind};
 use super::wire::{self, Context};
+use crate::book_feed::QuoteBook;
 use crate::book_feed::{BookBatch, BookCopy, OrderState, Pair};
-use crate::matching::types::QuoteBook;
 use crate::price::PriceSnapshot;
 use crate::price_api::remember_prices;
 use crate::swap_eta::{RememberedPrices, SettlementStats};

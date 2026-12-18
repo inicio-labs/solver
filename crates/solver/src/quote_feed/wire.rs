@@ -13,8 +13,8 @@ use thiserror::Error;
 use super::proto;
 use crate::book_feed::{BookEntry, Pair};
 use crate::clearing::BatchPrice;
+use crate::clearing::RateKey;
 use crate::db::postgres_models::RegisteredTokenRow;
-use crate::matching::types::RateKey;
 use crate::price::{
     AssetCode, ClearingMarket, MarketPlan, Markets, MarketsParts, Orientation, PairRules,
     PairSource, Quote, Symbol, SymbolQuote,

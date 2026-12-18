@@ -1,6 +1,6 @@
 # 3. Market maker V1 gateway, order lifecycle and recovery
 
-- **Status:** Proposed design. Product constraints identified as agreed below; open protocol and operating choices remain before implementation.
+- **Status:** Accepted, implemented. Later decisions change parts of it: [ADR 0008](0008-maker-orders-live-at-accept.md) (orders live at accept) and [ADR 0009](0009-self-trade-prevention-at-submit.md) (self-trade prevention at submit; maker orders are private notes only).
 - **Date:** 2026-10-02
 - **Revised:** 2026-10-02 — cancellation by cutoff and the `live_orders` view; maker intake and activation in parallel with ingest and settlement. Builds on PR #34.
 - **Revised:** 2026-10-03 — lineage-keyed maker metadata; public notes accepted through the gateway; RFQ router skips maker orders; makers rebuild payback/remainder notes from fill details; no cancel stream event; events kept and timestamped (expiry later); restore detection deferred.
@@ -533,7 +533,7 @@ Expiry/clock details, dead-man behavior, sequence-allocator failure recovery, ro
 This is a reviewed design, not an implementation audit or runtime verification. Source observations refer to the baseline reviewed on 27 September 2026; check the actual implementation branch and pinned dependencies before coding.
 
 - [Solver executor](../../crates/solver/src/executor/executor.rs): the inspected baseline discarded its returned transaction ID and could return inputs to Active after exhausted RPC retries. PR #34 replaced this with a journal written before broadcast and confirmation only by transaction ID.
-- [Business database](../../crates/solver/src/db/db.rs) and [manifest](../../crates/solver/Cargo.toml): the baseline uses SQLite/Diesel; PostgreSQL is the selected target. Reuse any completed migration work.
+- [Business database](../../crates/solver/src/db/) and [manifest](../../crates/solver/Cargo.toml): PostgreSQL through Diesel.
 - [PSWAP script](https://github.com/0xMiden/protocol/blob/next/crates/miden-standards/asm/standards/notes/pswap.masm) and [SDK lineage source](https://github.com/0xMiden/rust-sdk/blob/next/crates/rust-client/src/pswap/lineage.rs): verify facilities against the exact pinned release; these links track upstream branches.
 - The pinned `miden-client` 0.17.0-rc.2 imports expected note details, synchronizes notes and nullifiers through `StateSync`, and persists its cursor and note state in `miden-client-sqlite-store`. The maker-note watcher uses this client, with exact-ID lookup when notes enter the watch set and for a shared details commitment.
 - PostgreSQL [transactions](https://www.postgresql.org/docs/current/tutorial-transactions.html), [locking](https://www.postgresql.org/docs/current/explicit-locking.html), [sequence behavior](https://www.postgresql.org/docs/current/functions-sequence.html), [durability settings](https://www.postgresql.org/docs/current/runtime-config-wal.html), [LISTEN startup](https://www.postgresql.org/docs/current/sql-listen.html), [NOTIFY](https://www.postgresql.org/docs/current/sql-notify.html) and [PITR](https://www.postgresql.org/docs/current/continuous-archiving.html).

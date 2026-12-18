@@ -290,7 +290,7 @@ pub struct ExecutionBatch {
     pub filled_notes: Vec<FilledNote>,
     /// Exclusive ends of independently solvent groups. The executor may split
     /// only between these boundaries, never between counterparties in a group.
-    /// Empty means the whole batch is indivisible (legacy matching).
+    /// Empty means the whole batch is one group.
     pub group_ends: Vec<usize>,
 }
 

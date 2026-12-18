@@ -57,7 +57,6 @@ flowchart TB
     KS -->|signs as solver account| EXEC
 
     INGEST <--> DB
-    MATCH <--> DB
     EXEC <--> DB
     ADMIN --> DB
     OBS --> DB
@@ -65,19 +64,27 @@ flowchart TB
 
 ### Execution model (L2 threading)
 
-A miden `Client` is `!Send`, so the process is split across **four execution
-contexts** connected only by `Send` channels:
+A miden `Client` is `!Send`, so each client, and each service that must not
+stall the matcher, runs on its own OS thread with its own runtime. They are
+connected only by `Send` channels and the database pool:
 
-| Context | Client | Role |
+| Thread | Client | Role |
 |---|---|---|
-| **ingest OS thread** | keyless (no authenticator) | syncs the chain, parses PSWAP notes into orders, detects consumed-note nullifiers. Holds **no keys**. |
-| **executor OS thread** | keystore-backed | builds & submits the settlement transaction that consumes matched notes; captures surplus. The **only** signing path. |
-| **price-feed OS thread** (own runtime) | — | two Binance `bookTicker` readers and the publisher of the price snapshot ([ADR 0004](docs/adr/0004-binance-bookticker-prices.md)). Kept off the main thread so a long clearing pass cannot stall its sockets. |
-| **main thread** (`current_thread` runtime + `LocalSet`) | — | hosts the `Send` services: matcher, admin HTTP, obs HTTP. |
+| **main** (`current_thread` runtime + `LocalSet`) | — | the matcher, admin HTTP, obs HTTP. The matcher never touches the database: it learns every change from the book channel. |
+| **ingest** | keyless (no authenticator) | syncs the chain and parses new public PSWAP notes into orders. Holds **no keys**. |
+| **executor** | keystore-backed | builds, proves and submits the settlement transaction that consumes matched notes; captures surplus; claims incoming funds. The **only** signing path. |
+| **spend-watch** | node RPC only | watches every order note for its spend and retires spent orders. |
+| **price-feed** | — | two Binance `bookTicker` readers and the publisher of the price snapshot ([ADR 0004](docs/adr/0004-binance-bookticker-prices.md)). |
+| **quote-feed** | — | sends the book, order by order, to the quote hosts ([docs/quote-host.md](docs/quote-host.md)). |
+| **price-api** | — | the solver's own public price API, until the quote hosts take over (#114). |
+| **maker-gateway** (when enabled) | node RPC + a watcher client | the makers' gRPC API: intake, the note watcher, event streams ([ADR 0003](docs/adr/0003-market-maker-v1-gateway.md)). |
+| **wallet-door**, **order-link** (when wallet orders are on) | node RPC only | wallet orders sent through a quote host ([docs/wallet-orders.md](docs/wallet-orders.md)). |
+| **router** (off) | — | external RFQ routing; must stay disabled (see Configuration). |
 
-Data flow: `ingest → matcher` (new orders + consumed-note events) → `matcher →
-executor` (matched batches) → `executor → matcher` (re-feed of orders that
-didn't settle). All three persist to a shared PostgreSQL app DB. The order lifecycle
+Data flow: `ingest`, the maker gateway and the executor write orders and
+settlements to the shared PostgreSQL app DB, and publish each committed
+change to the matcher on the book channel; the matcher sends matched batches
+to the executor. The order lifecycle
 is `Active → Settling → Executed → OnchainNullified` (the last is terminal and
 authoritative — the chain nullifier is the source of truth).
 
@@ -88,6 +95,7 @@ authoritative — the chain nullifier is the source of truth).
 | `solver-bin` (root) | binary: config loading, tracing, Ctrl-C, wires `solver::start`. |
 | `crates/solver` | the engine: matching, ingest, executor, admin, obs, price, db. |
 | `crates/consume-script` | the MASM "consume-asset" tx script (sweeps surplus into the solver vault). |
+| `crates/quote-api` | the quote host: the public price API answered from the solver's quote feed, and `quote-shadow` for the cutover. See [docs/quote-host.md](docs/quote-host.md). |
 | `crates/e2e` | standalone devnet end-to-end harness (provision/fund/load/run). See [crates/e2e/README.md](crates/e2e/README.md). |
 | `crates/mock-binance` | local stand-in for Binance Spot market data (`exchangeInfo` + combined `bookTicker` stream) for devnet/local runs and tests. Tiny, no miden deps. |
 | `crates/mock-mirror` | devnet liquidity harness: posts favorable PSWAP counter-orders so the solver matches. See [crates/mock-mirror/README.md](crates/mock-mirror/README.md). |

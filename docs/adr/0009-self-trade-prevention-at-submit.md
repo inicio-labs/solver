@@ -1,6 +1,6 @@
 # 9. Self-trade prevention at submit
 
-- **Status:** Accepted, implemented, always on. It replaced [ADR 0005](0005-maker-self-trade-prevention.md) after a soak with both rules running ([runbook](../postgres-runbook.md#self-trade-prevention-at-submit)); ADR 0005's rule and both switches (`engine.maker_self_trade_prevention`, `engine.maker_cancel_crossing_on_submit`) are removed.
+- **Status:** Accepted, implemented, always on. It replaced [ADR 0005](0005-maker-self-trade-prevention.md) ([runbook](../postgres-runbook.md#self-trade-prevention-at-submit)); ADR 0005's rule and both switches (`engine.maker_self_trade_prevention`, `engine.maker_cancel_crossing_on_submit`) are removed.
 - **Date:** 2026-11-25
 - **Deciders:** Vaibhav Jindal. Maker requirements from Jordy (Pragma), 2026-10-23 and 2026-11-23.
 - **Scope:** maker orders submitted through the maker gateway (ADR 0003). Users' orders are never touched.
@@ -81,7 +81,7 @@ Where the result differs from a replay in seq order, or the rule leaves a gap:
 
 ## Consequences
 
-- ADR 0005 ran beside this rule during the soak, then was removed with both switches. Its stop source, `stp_reservation`, stays readable on old rows. A periodic read-only count of crossed open pairs, `solver_maker_crossed_open_pairs`, must stay 0 (runbook).
+- ADR 0005 was removed with both switches (#104, #105), without a soak with both rules running. Its stop source, `stp_reservation`, stays readable on old rows. A periodic read-only count of crossed open pairs, `solver_maker_crossed_open_pairs`, must stay 0 (runbook).
 - A maker can be cancelled by its own late retry: it must take every seq from one rising counter (guide, section 6).
 - Makers' clients see what the market maker guide lists under "What your client must handle" (section 12).
 

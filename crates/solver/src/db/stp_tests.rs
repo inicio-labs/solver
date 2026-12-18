@@ -1573,10 +1573,11 @@ fn the_crossed_pairs_count_finds_each_crossed_open_pair() -> Result<()> {
     );
     let mut fixture = TestSchema::migrated()?;
     let conn = &mut fixture.conn;
-    // Written without the self-trade step: a crossed pair of live orders.
+    // Written without the self-trade step: the second order of each pair is
+    // only claimed, outside an intake round, so a crossed pair stays open.
     let alpha = maker(conn, "alpha")?;
     submit(conn, alpha, 1, &ask(1, 100), true)?;
-    submit(conn, alpha, 2, &bid(2, 101), true)?;
+    submit(conn, alpha, 2, &bid(2, 101), false)?;
     assert_eq!(maker_db::crossed_open_pairs_tx(conn)?, 1);
     // And one whose ask is a parent the watcher retired while its
     // settlement is unresolved.
@@ -1591,12 +1592,12 @@ fn the_crossed_pairs_count_finds_each_crossed_open_pair() -> Result<()> {
             &[id(&retired)],
         )
     })?;
-    submit(conn, beta, 2, &bid(4, 101), true)?;
+    submit(conn, beta, 2, &bid(4, 101), false)?;
     assert_eq!(maker_db::crossed_open_pairs_tx(conn)?, 2);
     // Equal prices cross too.
     let delta = maker(conn, "delta")?;
     submit(conn, delta, 1, &ask(7, 100), true)?;
-    submit(conn, delta, 2, &bid(8, 100), true)?;
+    submit(conn, delta, 2, &bid(8, 100), false)?;
     assert_eq!(maker_db::crossed_open_pairs_tx(conn)?, 3);
     // Through intake, the rule leaves no crossed pair.
     let gamma = maker(conn, "gamma")?;

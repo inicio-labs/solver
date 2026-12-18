@@ -12,23 +12,12 @@ use super::postgres_test::{id, maker, reserve, set_status, status, statuses, Tes
 use super::DbError;
 use crate::gateway::intake::tests::pswap_note as note;
 use crate::gateway::proto;
-use crate::maker::{CommandHeader, MakerCommand, MakerId};
+use crate::maker::MakerId;
 use crate::types::{BookOrder, BookUpdate};
 
 /// Submit `note` for `maker_id` live at accept, so its order row is active.
 fn live(conn: &mut PgConnection, maker_id: MakerId, seq: u64, note: &Note) -> Result<()> {
-    use super::maker_db::{self, AcceptMode};
-    use miden_protocol::block::BlockNumber;
-    let header = CommandHeader::new(maker_id, format!("r{seq}"), seq).unwrap();
-    let command = MakerCommand::submit(note.clone())?;
-    conn.transaction::<_, DbError, _>(|conn| {
-        maker_db::execute_command_tx(
-            conn,
-            &header,
-            &command,
-            AcceptMode::Fresh(BlockNumber::from(7)),
-        )
-    })?;
+    super::postgres_test::submit(conn, maker_id, seq, note, true)?;
     assert_eq!(status(conn, note)?.as_deref(), Some("active"));
     Ok(())
 }

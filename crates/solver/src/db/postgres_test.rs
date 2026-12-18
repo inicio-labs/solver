@@ -19,7 +19,7 @@ use miden_protocol::testing::account_id::{
 use miden_protocol::Word;
 use miden_standards::note::{PswapNote, PswapNoteStorage};
 
-use super::maker_db::{self, AcceptMode, CommandOutcome};
+use super::maker_db::{self, AcceptGate, CommandOutcome};
 use crate::maker::{CommandHeader, MakerCommand, MakerId};
 use crate::types::OrderKeys;
 
@@ -259,8 +259,8 @@ pub fn maker(conn: &mut PgConnection, name: &str) -> Result<MakerId> {
     Ok(maker_db::create_maker_tx(conn, name)?.unwrap())
 }
 
-/// Run one command in its own transaction, live at accept on with a fresh
-/// watcher block when `live` is set.
+/// Run one command in its own transaction. With `live` set it runs as an
+/// intake round with live at accept on and the watcher fresh at block 7.
 pub fn run(
     conn: &mut PgConnection,
     maker_id: MakerId,
@@ -268,15 +268,28 @@ pub fn run(
     command: &MakerCommand,
     live: bool,
 ) -> Result<CommandOutcome> {
-    let accept = if live {
-        AcceptMode::Fresh(BlockNumber::from(7))
-    } else {
-        AcceptMode::Off
-    };
     let header = CommandHeader::new(maker_id, format!("r{seq}"), seq).unwrap();
-    Ok(conn.transaction::<_, DbError, _>(|conn| {
-        maker_db::execute_command_tx(conn, &header, command, accept)
-    })?)
+    if live {
+        return intake_round(conn, header, command, Some(7));
+    }
+    Ok(conn
+        .transaction::<_, DbError, _>(|conn| maker_db::claim_command_tx(conn, &header, command))?)
+}
+
+/// One command as an intake round, live at accept on: the watcher fresh at
+/// `block`, or stale for `None`. Returns the command's outcome.
+pub fn intake_round(
+    conn: &mut PgConnection,
+    header: CommandHeader,
+    command: &MakerCommand,
+    block: Option<u32>,
+) -> Result<CommandOutcome> {
+    let gate = AcceptGate::new(epoch(conn)?, move || block.map(BlockNumber::from));
+    let commands = [(header, command.clone())];
+    let mut round = conn.transaction::<_, DbError, _>(|conn| {
+        crate::gateway::intake::intake_round_tx(conn, &commands, &gate)
+    })?;
+    Ok(round.outcomes.remove(0).1)
 }
 
 pub fn submit(

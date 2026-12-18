@@ -890,12 +890,6 @@ impl SolverConfig {
             tracing::warn!("engine.debug_mode is ignored: miden-client 0.16 removed debug mode");
         }
     }
-
-    pub fn save(&self, path: &str) -> Result<()> {
-        let content = toml::to_string_pretty(self).context("Failed to serialize config")?;
-        std::fs::write(path, content)
-            .with_context(|| format!("Failed to write config file: {}", path))
-    }
 }
 
 #[cfg(test)]

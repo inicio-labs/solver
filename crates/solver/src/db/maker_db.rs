@@ -153,18 +153,6 @@ pub fn prelock_watcher_tx(
     lock_makers_ordered_tx(conn, &makers)
 }
 
-/// [`execute_command_tx`] on the confirmed path, for tests that need
-/// only the reply and the matcher's update.
-#[cfg(test)]
-pub fn execute_command_confirmed_tx(
-    conn: &mut PgConnection,
-    header: &CommandHeader,
-    command: &MakerCommand,
-) -> DbResult<(CommandReply, Option<MakerUpdate>)> {
-    let outcome = execute_command_tx(conn, header, command, AcceptMode::Off)?;
-    Ok((outcome.reply, outcome.update))
-}
-
 /// Why a submit with live at accept switched on still took the confirmed path
 /// (ADR 0008), for `/metrics`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr)]
@@ -259,43 +247,16 @@ pub struct CommandOutcome {
     pub fallback: Option<AcceptFallback>,
 }
 
-/// Write one maker command on its own, without the self-trade step, for
-/// tests (intake always runs the step, ADR 0009), returning its reply and the
-/// update the matcher must learn once the transaction commits. An exact retry
-/// or a conflict changes nothing and has no update: a change lost to a crash
-/// is restored by the matcher's startup hydration.
-///
-/// Unless `accept` is off, a newly claimed note goes live in this
-/// transaction (ADR 0008) if the round's watcher block is fresh and the
-/// order is not cancelled already; otherwise it takes the confirmed path.
-#[cfg(test)]
-pub fn execute_command_tx(
-    conn: &mut PgConnection,
-    header: &CommandHeader,
-    command: &MakerCommand,
-    accept: AcceptMode,
-) -> DbResult<CommandOutcome> {
-    write_command_tx(conn, header, command, accept)
-}
-
-/// Write one maker command in an intake round (ADR 0009): a submit is only
-/// claimed (the round decides which claims go live), and one with more than
-/// [`MAX_NEWER_LINEAGES`] of its maker's orders on the pair above its seq is
-/// refused before the claim. An exact retry or a conflict changes nothing
-/// and gets its stored reply.
+/// Write one maker command in an intake round (ADR 0009), returning its reply
+/// and the update the matcher must learn once the transaction commits. A
+/// submit is only claimed (the round decides which claims go live), and one
+/// with more than [`MAX_NEWER_LINEAGES`] of its maker's orders on the pair
+/// above its seq is refused before the claim. An exact retry or a conflict
+/// changes nothing and gets its stored reply.
 pub fn claim_command_tx(
     conn: &mut PgConnection,
     header: &CommandHeader,
     command: &MakerCommand,
-) -> DbResult<CommandOutcome> {
-    write_command_tx(conn, header, command, AcceptMode::Off)
-}
-
-fn write_command_tx(
-    conn: &mut PgConnection,
-    header: &CommandHeader,
-    command: &MakerCommand,
-    accept: AcceptMode,
 ) -> DbResult<CommandOutcome> {
     let replayed = |reply| CommandOutcome {
         reply,
@@ -310,8 +271,6 @@ fn write_command_tx(
         return Ok(replayed(reply));
     }
     let maker_id = header.maker_id;
-    let mut live = None;
-    let mut fallback = None;
     let (result, update) = match command {
         MakerCommand::Submit {
             note,
@@ -322,13 +281,6 @@ fn write_command_tx(
             if self_trade::far_below_history_tx(conn, maker_id, &keys.market, header.seq)? {
                 (CommandResult::SeqBelowHistory, None)
             } else if claim_lineage_tx(conn, header, note, keys, *amounts, *expires_at_unix_ms)? {
-                match accept {
-                    AcceptMode::Off => {}
-                    AcceptMode::Stale => fallback = Some(AcceptFallback::WatcherStale),
-                    AcceptMode::Fresh(block) => {
-                        live = go_live_at_accept_tx(conn, block, maker_id, &keys.lineage_id, note)?;
-                    }
-                }
                 (CommandResult::Accepted, None)
             } else {
                 (CommandResult::AlreadyRegistered, None)
@@ -388,8 +340,8 @@ fn write_command_tx(
     Ok(CommandOutcome {
         reply: CommandReply::Committed(result),
         update,
-        live,
-        fallback,
+        live: None,
+        fallback: None,
     })
 }
 
@@ -431,18 +383,18 @@ fn claim_lineage_tx(
     Ok(claimed == 1)
 }
 
-/// Put a newly claimed submit's order live now, before its note is in a
-/// block (ADR 0008): store the root row, pass it through the liveness rule,
-/// and only if it is kept, flag the lineage with `accept_block` and report
-/// LIVE. An order cancelled before its submit leaves no row and takes the
-/// confirmed path. The claim guaranteed that the note has no row yet.
+/// Put a self-trade winner's order live now, before its note is in a block
+/// (ADR 0008): store the root row, pass it through the liveness rule for its
+/// maker tag, flag the lineage with `accept_block` and report LIVE. The
+/// claim guaranteed that the note has no row yet, and the round passes only
+/// open winners (ADR 0009), so the rule keeps the row.
 pub(crate) fn go_live_at_accept_tx(
     conn: &mut PgConnection,
     accept_block: BlockNumber,
     maker_id: MakerId,
     lineage_id: &LineageId,
     note: &Note,
-) -> DbResult<Option<BookOrder>> {
+) -> DbResult<BookOrder> {
     let row = NewOrderRow::parsed(note, now_unix())?;
     let inserted: OrderRow = diesel::insert_into(orders::table)
         .values(&row)
@@ -455,18 +407,16 @@ pub(crate) fn go_live_at_accept_tx(
             ..BookUpdate::default()
         },
     )?;
-    let Some(order) = kept.active.pop() else {
-        // Cancelled before it was submitted: the confirmed path, as if this
-        // row had never been written.
-        diesel::delete(orders::table.find(&row.note_id)).execute(conn)?;
-        return Ok(None);
-    };
+    let order = kept
+        .active
+        .pop()
+        .ok_or(DbError::Corrupt("a self-trade winner is not live"))?;
     diesel::update(maker_lineages::table.find(lineage_id))
         .set(maker_lineages::accept_block.eq(Some(i64::from(accept_block.as_u32()))))
         .execute(conn)?;
     let body = order_status(note, proto::OrderState::Live, "");
     gateway::append_event_tx(conn, maker_id, Some(lineage_id), &body)?;
-    Ok(Some(order))
+    Ok(order)
 }
 
 /// Record the command, or return the reply it already has: the stored result
@@ -1947,9 +1897,10 @@ mod tests {
         seq: u64,
         command: MakerCommand,
     ) -> Result<(CommandReply, Option<MakerUpdate>)> {
-        Ok(conn.transaction::<_, DbError, _>(|conn| {
-            execute_command_confirmed_tx(conn, &header(maker_id, request_id, seq), &command)
-        })?)
+        let outcome = conn.transaction::<_, DbError, _>(|conn| {
+            claim_command_tx(conn, &header(maker_id, request_id, seq), &command)
+        })?;
+        Ok((outcome.reply, outcome.update))
     }
 
     fn submit(note: &Note) -> MakerCommand {
@@ -2318,7 +2269,7 @@ mod tests {
                 (header(alpha, "s3", 3), submit(&note(3))),
             ]
             .iter()
-            .map(|(header, command)| Ok(execute_command_confirmed_tx(conn, header, command)?.0))
+            .map(|(header, command)| Ok(claim_command_tx(conn, header, command)?.reply))
             .collect::<DbResult<Vec<_>>>()
         })?;
         assert_eq!(
@@ -2645,7 +2596,7 @@ mod tests {
         canceller.transaction::<_, DbError, _>(|conn| {
             prelock_command_makers_tx(conn, &commands)?;
             for (header, command) in &commands {
-                execute_command_confirmed_tx(conn, header, command)?;
+                claim_command_tx(conn, header, command)?;
             }
             Ok(())
         })?;
@@ -3351,7 +3302,7 @@ mod tests {
                 );
                 std::thread::sleep(Duration::from_millis(10));
             }
-            execute_command_confirmed_tx(
+            claim_command_tx(
                 &mut fixture.conn,
                 &header(alpha, "c2", 2),
                 &cancel_all(CutoffScope::all()),

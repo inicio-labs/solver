@@ -11,7 +11,7 @@ use diesel::prelude::*;
 use miden_protocol::block::BlockNumber;
 use miden_protocol::note::Note;
 
-use super::maker_db::{self, AcceptFallback, AcceptGate, AcceptMode, Close, CommandOutcome};
+use super::maker_db::{self, AcceptFallback, AcceptGate, Close, CommandOutcome};
 use super::postgres_db::{
     self, confirm_settlement_tx, finish_discarded_settlement_tx, live_book_update_tx,
     test_consumer, NodeAnswer,
@@ -39,13 +39,8 @@ fn accept_with(
     command: &MakerCommand,
     block: Option<u32>,
 ) -> Result<CommandOutcome> {
-    let accept = block.map_or(AcceptMode::Stale, |block| {
-        AcceptMode::Fresh(BlockNumber::from(block))
-    });
     let header = CommandHeader::new(maker_id, format!("r{seq}"), seq).unwrap();
-    Ok(conn.transaction::<_, DbError, _>(|conn| {
-        maker_db::execute_command_tx(conn, &header, command, accept)
-    })?)
+    postgres_test::intake_round(conn, header, command, block)
 }
 
 fn accept(
@@ -70,9 +65,7 @@ fn command(
     command: MakerCommand,
 ) -> Result<()> {
     let header = CommandHeader::new(maker_id, format!("r{seq}"), seq).unwrap();
-    conn.transaction::<_, DbError, _>(|conn| {
-        maker_db::execute_command_confirmed_tx(conn, &header, &command)
-    })?;
+    conn.transaction::<_, DbError, _>(|conn| maker_db::claim_command_tx(conn, &header, &command))?;
     Ok(())
 }
 
@@ -161,6 +154,11 @@ fn other_submits_take_the_confirmed_path_without_a_trace() -> Result<()> {
         assert_eq!((state.as_str(), block), ("pending", None));
         Ok(())
     };
+    let closed = |conn: &mut PgConnection, note: &Note| -> Result<()> {
+        let (state, block) = lineage(conn, note)?;
+        assert_eq!((state.as_str(), block), ("rejected", None));
+        Ok(())
+    };
 
     let stale = note(2);
     let outcome = accept_with(conn, alpha, 2, &MakerCommand::submit(stale.clone())?, None)?;
@@ -169,13 +167,13 @@ fn other_submits_take_the_confirmed_path_without_a_trace() -> Result<()> {
     unflagged(conn, &stale)?;
 
     // Cancelled before its submit, by lineage or by a later cutoff: no row,
-    // no flag, no LIVE.
+    // no flag, no LIVE, and the round closes the claim (ADR 0009).
     let stopped = note(4);
     cancel(conn, alpha, 4, &stopped)?;
     let outcome = accept(conn, alpha, 5, &stopped)?;
     assert_eq!((outcome.live.is_none(), outcome.fallback), (true, None));
     assert_eq!(status(conn, &stopped)?, None);
-    unflagged(conn, &stopped)?;
+    closed(conn, &stopped)?;
     let below = note(6);
     command(
         conn,
@@ -188,7 +186,7 @@ fn other_submits_take_the_confirmed_path_without_a_trace() -> Result<()> {
     let outcome = accept(conn, alpha, 10, &below)?;
     assert!(outcome.live.is_none());
     assert_eq!(status(conn, &below)?, None);
-    unflagged(conn, &below)?;
+    closed(conn, &below)?;
     assert!(statuses(conn, alpha)?.is_empty());
 
     // The confirmed path itself, with the switch off.

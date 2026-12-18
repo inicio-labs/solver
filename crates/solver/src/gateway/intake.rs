@@ -958,8 +958,7 @@ pub(crate) mod tests {
         let (stored, replay) = tokio::task::spawn_blocking(move || -> DbResult<_> {
             let mut conn = crate::db::postgres_migrations::connect(&url)?;
             let stored = maker_db::stored_result_tx(&mut conn, alpha, &request_id)?;
-            let replay =
-                maker_db::execute_command_confirmed_tx(&mut conn, &retry_header, &retry_command)?;
+            let replay = maker_db::claim_command_tx(&mut conn, &retry_header, &retry_command)?;
             Ok((stored, replay))
         })
         .await
@@ -967,7 +966,7 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(stored, Some(CommandResult::Accepted));
         assert_eq!(
-            replay,
+            (replay.reply, replay.update),
             (CommandReply::Replayed(CommandResult::Accepted), None)
         );
     }

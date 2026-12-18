@@ -460,17 +460,15 @@ pub fn self_trade_round_tx(
                     .push((submit.index, AcceptFallback::WatcherStale));
             }
             AcceptMode::Fresh(block) => {
-                let live = go_live_at_accept_tx(
+                let order = go_live_at_accept_tx(
                     conn,
                     block,
                     submit.header.maker_id,
                     &submit.keys.lineage_id,
                     submit.note,
                 )?;
-                if let Some(order) = live {
-                    round.appended = true;
-                    round.live.push((submit.index, order));
-                }
+                round.appended = true;
+                round.live.push((submit.index, order));
             }
         }
     }

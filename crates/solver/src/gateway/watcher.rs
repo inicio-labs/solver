@@ -1275,7 +1275,7 @@ mod tests {
             let header = CommandHeader::new(self.maker_id, request_id.into(), seq).unwrap();
             self.db
                 .pool
-                .write(move |conn| maker_db::execute_command_confirmed_tx(conn, &header, &command))
+                .write(move |conn| maker_db::claim_command_tx(conn, &header, &command))
                 .await
                 .unwrap();
         }
@@ -1590,8 +1590,13 @@ mod tests {
                 .db
                 .pool
                 .write(move |conn| {
-                    let accept = maker_db::AcceptMode::Fresh(BlockNumber::from(block));
-                    maker_db::execute_command_tx(conn, &header, &command, accept)
+                    let epoch = crate::db::postgres_test::epoch(conn)
+                        .map_err(|_| crate::db::DbError::Corrupt("no owner epoch"))?;
+                    let gate =
+                        maker_db::AcceptGate::new(epoch, move || Some(BlockNumber::from(block)));
+                    let mut round =
+                        crate::gateway::intake::intake_round_tx(conn, &[(header, command)], &gate)?;
+                    Ok(round.outcomes.remove(0).1)
                 })
                 .await
                 .unwrap();

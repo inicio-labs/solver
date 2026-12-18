@@ -204,6 +204,20 @@ fn scaled(price: BatchPrice, factor: u32) -> Result<BatchPrice, ClearingError> {
     )
 }
 
+/// The price at which an order on `side` just becomes eligible after the fee:
+/// [`sell_limit`] for a sell, [`buy_limit`] for a buy.
+pub(crate) fn limit(
+    side: OrderSide,
+    offered: u64,
+    requested: u64,
+    fee_ppm: u32,
+) -> Result<BatchPrice, ClearingError> {
+    match side {
+        OrderSide::SellBase => sell_limit(offered, requested, fee_ppm),
+        OrderSide::BuyBase => buy_limit(offered, requested, fee_ppm),
+    }
+}
+
 /// The lowest price at which a sell offering `offered` base for `requested`
 /// quote is eligible after the fee: `eligible_units`' threshold, exactly.
 pub(crate) fn sell_limit(

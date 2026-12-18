@@ -9,28 +9,15 @@
 use std::collections::{btree_map, BTreeMap};
 
 use miden_protocol::note::NoteId;
-use ruint::aliases::U256;
 
 use super::ClearingBook;
-pub(crate) use crate::clearing::bounded::WalkStop;
 use crate::clearing::bounded::{self, Band, Leg, Legs};
 use crate::clearing::{BatchPrice, ClearingError, OrderKey, OrderSide};
 use crate::types::TokenId;
 
-/// The walk's price and what produced it.
-#[derive(Clone, Debug)]
-pub(crate) struct BoundedPrice {
-    pub(crate) price: BatchPrice,
-    /// The limits of the last sell and buy the walk paired: every price
-    /// between them trades the walk's volume.
-    pub(crate) sell_limit: BatchPrice,
-    pub(crate) buy_limit: BatchPrice,
-    /// Quote units at the mid, scaled by the mid's base units.
-    pub(crate) volume: U256,
-    pub(crate) stop: WalkStop,
-    /// The order whose limit is the price; `None` when the price is the mid.
-    pub(crate) price_setter: Option<NoteId>,
-}
+/// The walk's price and what produced it: the shared walk's result over
+/// the book's orders.
+pub(crate) type BoundedPrice = bounded::Walked<NoteId>;
 
 /// One side of the pair's index, best first.
 type Ids<'a> = std::iter::Flatten<std::option::IntoIter<btree_map::Values<'a, OrderKey, NoteId>>>;
@@ -72,17 +59,7 @@ impl ClearingBook {
             band,
             fee_ppm,
         };
-        let Some(walked) = bounded::walk(&band, max_orders_per_side, &mut legs)? else {
-            return Ok(None);
-        };
-        Ok(Some(BoundedPrice {
-            price: walked.price,
-            sell_limit: walked.sell_limit,
-            buy_limit: walked.buy_limit,
-            volume: walked.volume,
-            stop: walked.stop,
-            price_setter: walked.price_setter,
-        }))
+        bounded::walk(&band, max_orders_per_side, &mut legs)
     }
 }
 

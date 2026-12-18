@@ -181,15 +181,9 @@ pub(crate) struct VerdictTerms {
     pub tolerance_bps: u64,
 }
 
-/// The order the wallet is about to sign.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ProposedOrder {
-    pub offered: u64,
-    pub requested: u64,
-    /// The note's smallest partial fill, in requested units; 0 means none,
-    /// as in PSWAP.
-    pub min_fill_step: u64,
-}
+/// The order the wallet is about to sign: the same terms as a queued order
+/// (`min_fill_step` in requested units, 0 for none, as in PSWAP).
+pub(crate) type ProposedOrder = QueuedOrder;
 
 /// What the matcher would do with a [`ProposedOrder`] now. Amounts are base
 /// units.
@@ -273,7 +267,7 @@ pub(crate) fn judge(
     } else if eligible_at(tolerance_edge(side, price, terms.tolerance_bps)?)?.is_some() {
         (
             PriceBand::Tolerated,
-            trigger_price(side, fee_ppm, offered, requested)?,
+            bounded::limit(side, offered, requested, fee_ppm)?,
         )
     } else {
         return Ok(unfilled(PriceBand::OffMarket));
@@ -720,28 +714,6 @@ fn tolerance_edge(
         checked_mul(price.quote_units, quote_factor)?,
         checked_mul(price.base_units, base_factor)?,
     )
-}
-
-/// The price at which an order just becomes eligible after the fee:
-/// [`eligible_units`]'s boundary solved for the price.
-fn trigger_price(
-    side: OrderSide,
-    fee_ppm: u32,
-    offered: u64,
-    requested: u64,
-) -> Result<BatchPrice, ClearingError> {
-    match side {
-        // requested × 10^6 = offered × price × (10^6 − fee)
-        OrderSide::SellBase => BatchPrice::new(
-            checked_mul(requested, PPM_DENOMINATOR)?,
-            checked_mul(offered, PPM_DENOMINATOR - fee_ppm)?,
-        ),
-        // offered × 10^6 = requested × price × (10^6 + fee)
-        OrderSide::BuyBase => BatchPrice::new(
-            checked_mul(offered, PPM_DENOMINATOR)?,
-            checked_mul(requested, PPM_DENOMINATOR + fee_ppm)?,
-        ),
-    }
 }
 
 /// What `offered` is worth at `price`, in requested units, rounded down.

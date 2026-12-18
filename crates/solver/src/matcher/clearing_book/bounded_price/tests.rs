@@ -7,11 +7,12 @@ use miden_protocol::testing::account_id::{
 use miden_protocol::Word;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
+use ruint::aliases::U256;
 use rust_decimal::Decimal;
 
 use super::super::tests::{fixture, tagged};
 use super::*;
-use crate::clearing::bounded::{buy_limit, compare, sell_limit};
+use crate::clearing::bounded::{buy_limit, compare, sell_limit, WalkStop};
 use crate::maker::MakerId;
 
 fn base() -> TokenId {

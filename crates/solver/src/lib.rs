@@ -8,7 +8,6 @@ pub mod ingest;
 pub mod maker;
 pub mod matcher;
 pub mod obs;
-pub mod order;
 pub mod order_link;
 pub mod pipeline;
 pub mod price;

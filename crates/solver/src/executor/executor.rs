@@ -45,13 +45,15 @@ const MAX_SUBMISSION_RETRIES: u32 = 5;
 /// Initial backoff before retrying an indeterminate submission.
 const INITIAL_SUBMISSION_BACKOFF: Duration = Duration::from_millis(500);
 
-/// Maximum per-attempt backoff sleep. Caps `INITIAL_SUBMISSION_BACKOFF * 2^n`.
-const MAX_SUBMISSION_BACKOFF: Duration = Duration::from_secs(30);
-
 /// Upper bound on one transaction's fee, in multiples of the verification base
 /// fee: `fee = base × (⌊log2 cycles⌋ + 1)` ≤ 30 × base at the 2^29 cycle cap,
 /// and the auth procedure may reserve up to 2×.
 const FEE_HEADROOM_MULTIPLIER: u64 = 64;
+
+/// One settlement's worst-case fee in the fee asset, at `base_fee`.
+fn worst_case_fee(base_fee: u32) -> u64 {
+    u64::from(base_fee) * FEE_HEADROOM_MULTIPLIER
+}
 
 /// Most incoming notes claimed into the solver's vault in one transaction.
 const MAX_CLAIM_NOTES: usize = 16;
@@ -843,21 +845,15 @@ fn record_settlement(
     }
 }
 
-/// Incoming P2ID/P2IDE notes worth claiming into the solver's vault. On a
-/// fee-charging chain each must carry at least one settlement's worst-case fee
-/// in the fee asset, so a claim never costs more than it brings in and dust
-/// notes can't drain the solver through claim fees. `fee` is `None` when the
-/// client can't report fee parameters (mocks); then everything qualifies.
-/// Only P2ID/P2IDE: the executor store also holds PSWAP remainders the solver
-/// created, which it can consume but must not.
+/// The incoming payments (P2ID/P2IDE, see [`claim_incoming_funds`]) worth
+/// claiming into the solver's vault. On a fee-charging chain each must carry
+/// at least one settlement's worst-case fee in the fee asset, so a claim never
+/// costs more than it brings in and dust notes can't drain the solver through
+/// claim fees. `fee` is `None` when the client can't report fee parameters
+/// (mocks); then everything qualifies.
 fn select_claimable(notes: Vec<Note>, fee: Option<(AccountId, u32)>) -> Vec<Note> {
-    let (p2id, p2ide) = (P2idNote::script_root(), P2ideNote::script_root());
     notes
         .into_iter()
-        .filter(|note| {
-            let root = note.recipient().script().root();
-            root == p2id || root == p2ide
-        })
         .filter(|note| match fee {
             Some((fee_faucet, base_fee)) if base_fee > 0 => {
                 let fee_amount: u64 = note
@@ -866,7 +862,7 @@ fn select_claimable(notes: Vec<Note>, fee: Option<(AccountId, u32)>) -> Vec<Note
                     .filter(|asset| asset.faucet_id() == fee_faucet)
                     .map(|asset| u64::from(asset.amount()))
                     .sum();
-                fee_amount >= u64::from(base_fee) * FEE_HEADROOM_MULTIPLIER
+                fee_amount >= worst_case_fee(base_fee)
             }
             _ => true,
         })
@@ -891,9 +887,10 @@ async fn claim_incoming_funds(
     miden_adapter: &Arc<Mutex<dyn MidenClient>>,
     solver_id: AccountId,
 ) -> ExecResult<usize> {
-    // Only P2ID/P2IDE notes are screened: the store also holds every private
-    // remainder our settlements created, and screening runs a trial
-    // transaction per note (`get_consumable_notes` would screen them all).
+    // Only P2ID/P2IDE notes are screened and claimed: the store also holds
+    // every private remainder our settlements created, which the solver can
+    // consume but must not, and screening runs a trial transaction per note
+    // (`get_consumable_notes` would screen them all).
     let notes = {
         let client = client.lock().await;
         let (p2id, p2ide) = (P2idNote::script_root(), P2ideNote::script_root());
@@ -1478,7 +1475,7 @@ impl Executor {
                 }
                 _ = tokio::time::sleep(backoff) => {}
             }
-            backoff = (backoff * 2).min(MAX_SUBMISSION_BACKOFF);
+            backoff *= 2;
         }
         unreachable!("loop exits via return inside the matched arms")
     }
@@ -1495,7 +1492,7 @@ impl Executor {
         if base_fee == 0 {
             return Ok(());
         }
-        let need = u64::from(base_fee) * FEE_HEADROOM_MULTIPLIER;
+        let need = worst_case_fee(base_fee);
         let have = self
             .client
             .lock()
@@ -2171,7 +2168,7 @@ mod claim_tests {
     #[test]
     fn claims_only_notes_worth_their_claim_fee() {
         let mut rng = RandomCoin::new(Word::default());
-        let need = u64::from(BASE_FEE) * FEE_HEADROOM_MULTIPLIER;
+        let need = worst_case_fee(BASE_FEE);
         let enough = p2id(fee_faucet(), need, &mut rng);
         let dust = p2id(fee_faucet(), need - 1, &mut rng);
         let no_fee_asset = p2id(other_faucet(), 1_000_000, &mut rng);

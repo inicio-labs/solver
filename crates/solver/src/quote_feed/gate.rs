@@ -30,8 +30,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::source::{self, Session};
 use super::wire::Context;
+use crate::book_feed::QuoteBook;
 use crate::book_feed::{BookEntry, BookFeed};
-use crate::matching::types::{QuoteBook, RateKey};
+use crate::clearing::RateKey;
 use crate::price::{AssetCode, MarketPlan, PriceSnapshot};
 use crate::price_api::AnswerTerms;
 use crate::swap_eta::{RememberedPrices, SettlementStats};

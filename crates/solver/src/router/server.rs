@@ -23,7 +23,7 @@ use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::matching::types::DexId;
+use super::DexId;
 use crate::types::now_millis;
 use pswap_lp_sdk::protocol::{handover_frame, ClientMsg, ServerMsg};
 use crate::router::{Pair, Quote, QuotesSnapshot, RouteBatch};
@@ -331,7 +331,7 @@ pub fn spawn_router_thread(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::matching::types::TokenId;
+    use crate::types::TokenId;
     use crate::router::RoutedNote;
     use miden_protocol::note::NoteId;
     use miden_protocol::testing::account_id::{

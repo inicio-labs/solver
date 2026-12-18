@@ -31,7 +31,7 @@ use tokio_util::sync::CancellationToken;
 use super::copy::{Arrival, Changed, CopyError, FeedCopy, Hello, SnapshotBuilder};
 use super::proto::{self, frame::Kind};
 use super::wire::{Decoder, PROTOCOL};
-use crate::matching::types::QuoteBook;
+use crate::book_feed::QuoteBook;
 use crate::price::PriceSnapshot;
 use crate::price_api::QuoteContext;
 use crate::swap_eta::{RememberedPrices, SettlementStats};

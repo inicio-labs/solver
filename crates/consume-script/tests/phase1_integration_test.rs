@@ -1,9 +1,6 @@
 use std::collections::BTreeMap;
 
 use consume_script::ConsumeAssetScript;
-use solver::matching::engine::MatchingEngine;
-use solver::matching::order_book::OrderBook;
-use solver::matching::price_feed::FixedPriceFeed;
 use miden_protocol::account::auth::AuthScheme;
 use miden_protocol::asset::{Asset, FungibleAsset};
 use miden_protocol::crypto::rand::{FeltRng, RandomCoin};
@@ -100,28 +97,6 @@ async fn phase1_match_and_execute_multiple_orders() -> anyhow::Result<()> {
     builder.add_output_note(RawOutputNote::Full(bob_note_2.clone()));
 
     let mock_chain = builder.build()?;
-
-    // ── Run matching engine ──
-    let mut feed = FixedPriceFeed::new();
-    feed.set_price_cents(usdc_faucet.id(), 1);
-    feed.set_price_cents(eth_faucet.id(), 2000);
-
-    let book = OrderBook::new(feed);
-    let mut engine = MatchingEngine::new(book);
-
-    // Alice1: sell 2000 USDC, buy 1 ETH
-    engine.book.add_user_order(alice_note_1.id(), usdc_faucet.id(), eth_faucet.id(), 2000, 1);
-    // Alice2: sell 4000 USDC, buy 2 ETH
-    engine.book.add_user_order(alice_note_2.id(), usdc_faucet.id(), eth_faucet.id(), 4000, 2);
-    // Bob1: sell 1 ETH, buy 1600 USDC
-    engine.book.add_user_order(bob_note_1.id(), eth_faucet.id(), usdc_faucet.id(), 1, 1600);
-    // Bob2: sell 2 ETH, buy 3200 USDC
-    engine.book.add_user_order(bob_note_2.id(), eth_faucet.id(), usdc_faucet.id(), 2, 3200);
-
-    let batch = engine.run();
-
-    assert!(batch.cycles_executed >= 2, "should find at least 2 cycles, got {}", batch.cycles_executed);
-    assert_eq!(batch.remaining_orders, 0, "all orders should be matched");
 
     // ── Map fills to PSWAP note args ──
     // All fills via inflight (solver has no initial assets).

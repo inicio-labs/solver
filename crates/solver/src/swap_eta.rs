@@ -27,12 +27,13 @@ use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde::Serialize;
 
+use crate::book_feed::{BookLevel, QueuedOrder};
 use crate::clearing::bounded::{self, compare, Band, Leg, Legs, Walked};
+use crate::clearing::RateKey;
 use crate::clearing::{
     checked_mul, eligible_units, full_fill_fee, mul_div_floor, BatchPrice, ClearingConfig,
     ClearingError, ClearingOutcome, MatchOrder, OrderSide, PairBatch, PairMatcher, PPM_DENOMINATOR,
 };
-use crate::matching::types::{BookLevel, QueuedOrder, RateKey};
 use crate::price::{OrderMarket, PricePrecision};
 use crate::types::{TokenId, UnixSecs};
 
@@ -762,9 +763,9 @@ fn to_u64(value: U256) -> Result<u64, ClearingError> {
 /// Can an order offering `offered_a` of token A and requesting `requested_b` of
 /// token B fill against `best` — the top level of the **opposite** pair (B→A)?
 ///
-/// Crossing is strict (`>`), mirroring
-/// [`crate::matching::types::Order::is_profitable_with`]; additionally the top
-/// level must hold enough volume (`best.volume >= requested_b`).
+/// Crossing is strict (`>`), the rule of the matching engine this route was
+/// built against; additionally the top level must hold enough volume
+/// (`best.volume >= requested_b`).
 pub(crate) fn eval_can_fill(offered_a: u64, requested_b: u64, best: Option<BookLevel>) -> bool {
     let Some(best) = best else {
         return false;

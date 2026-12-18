@@ -6,8 +6,8 @@ use miden_protocol::testing::account_id::{
 
 use super::*;
 use crate::book_feed::{BookEntry, BookFeed};
+use crate::clearing::RateKey;
 use crate::db::postgres_models::RegisteredTokenRow;
-use crate::matching::types::RateKey;
 use crate::price::{AssetCode, ClearingMarket, MarketPlan, PairRules, Symbol};
 use crate::price_api::AnswerTerms;
 use crate::quote_feed::source::{self, Session};
@@ -169,7 +169,7 @@ async fn the_host_answers_only_from_a_synced_feed() {
     ));
     let (_prices_tx, prices_rx) = watch::channel(prices);
     let (_stats_tx, stats_rx) = watch::channel(Arc::new(SettlementStats::default()));
-    let (book, _) = watch::channel(Arc::new(crate::matching::types::QuoteBook::default()));
+    let (book, _) = watch::channel(Arc::new(crate::book_feed::QuoteBook::default()));
     let (remembered, _) = watch::channel(Arc::new(RememberedPrices::new()));
     let solver = CancellationToken::new();
     let _stop_solver = solver.clone().drop_guard();

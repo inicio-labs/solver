@@ -62,9 +62,9 @@ use tower_http::cors::{Any, CorsLayer};
 use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::timeout::TimeoutLayer;
 
+use crate::book_feed::{BookLevel, QuoteBook, SwapBookSnapshot};
 use crate::clearing::{BatchPrice, OrderSide};
 use crate::db::postgres_models::RegisteredTokenRow;
-use crate::matching::types::{BookLevel, QuoteBook, SwapBookSnapshot};
 use crate::price::PricePrecision;
 use crate::price::{MarketPlan, OrderMarket, PriceSnapshot, PriceUnavailable, Valued};
 use crate::swap_eta::{

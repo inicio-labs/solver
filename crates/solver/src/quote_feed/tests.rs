@@ -24,9 +24,10 @@ use super::proto::{self, frame::Kind};
 use super::source::{FeedState, Session};
 use super::sync::{FeedHealth, Phase, Resync, SyncConfig, SyncLoop, SyncOutputs};
 use super::wire::{self, Context, Decoder};
+use crate::book_feed::QuoteBook;
 use crate::book_feed::{BookEntry, BookFeed, Pair};
+use crate::clearing::RateKey;
 use crate::db::postgres_models::RegisteredTokenRow;
-use crate::matching::types::{QuoteBook, RateKey};
 use crate::price::{
     AssetCode, ClearingMarket, MarketPlan, PairRules, PriceSnapshot, Quote, Symbol, SymbolQuote,
 };

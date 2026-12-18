@@ -16,8 +16,8 @@ use thiserror::Error;
 
 use super::proto::{self, frame::Kind};
 use super::wire::{self, WireError};
+use crate::book_feed::QuoteBook;
 use crate::book_feed::{BookBatch, BookCopy, OrderState};
-use crate::matching::types::QuoteBook;
 use crate::price::{Markets, PriceSnapshot, SymbolQuote};
 use crate::swap_eta::{RememberedPrices, SettlementStats};
 

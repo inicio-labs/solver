@@ -443,7 +443,6 @@ mod tests {
     use crate::db::postgres_test::TestDb;
     use crate::ingest::tests::MockMidenClient;
     use crate::ingest::MidenClient;
-    use crate::matching::price_feed::{FixedPriceFeed, PriceFeed};
 
     fn test_token_a() -> TokenId {
         AccountId::try_from(ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET).unwrap()
@@ -541,24 +540,6 @@ mod tests {
                 .len(),
             2
         );
-    }
-
-    #[test]
-    fn is_order_profitable_excludes_unpriced_token() {
-        let token_a = test_token_a();
-        let token_b = test_token_b();
-        let mut feed = FixedPriceFeed::new();
-        feed.set_price_cents(token_a, 100);
-
-        // requested side unpriced ⇒ excluded regardless of amounts.
-        assert!(!feed.is_order_profitable(token_a, 1_000_000, token_b, 1));
-        // offered side unpriced ⇒ excluded.
-        assert!(!feed.is_order_profitable(token_b, 1_000_000, token_a, 1));
-
-        // Both priced ⇒ normal profitability comparison resumes.
-        feed.set_price_cents(token_b, 100);
-        assert!(feed.is_order_profitable(token_a, 10, token_b, 10));
-        assert!(!feed.is_order_profitable(token_a, 1, token_b, 10));
     }
 
     #[tokio::test]

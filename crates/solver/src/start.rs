@@ -1,6 +1,6 @@
 //! Top-level entry point: takes a [`ClientFactory`] + parsed config, wires up
-//! the full pipeline across **three** execution contexts and runs until
-//! shutdown.
+//! the full pipeline across the main thread and the worker threads (the
+//! README's execution model lists them) and runs until shutdown.
 //!
 //! L2 threading model: `Client<AUTH>` is `!Send`, so each client lives on its
 //! own OS thread (own `current_thread` runtime + `LocalSet`), built there via

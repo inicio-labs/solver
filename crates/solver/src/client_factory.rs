@@ -34,14 +34,10 @@ pub trait ClientFactory: Send + Sync + 'static {
     /// account + keys are provisioned into the store/keystore out-of-band.
     async fn build_executor(&self) -> Result<Client<FilesystemKeyStore>>;
 
-    /// Build a standalone RPC client for the **same node** the clients use.
-    ///
-    /// Used by the executor's zombie-note classification path
-    /// (`MidenClientAdapter::check_consumed_notes`) to query nullifier commit
-    /// heights directly, instead of reaching a `Client`'s internal RPC via
-    /// the `#[cfg(feature = "testing")]`-gated `Client::test_rpc_api()`
-    /// accessor — which previously forced the production build to enable
-    /// miden-client's `testing` feature. Synchronous: constructing a gRPC
-    /// client / cloning a mock handle does no I/O.
+    /// Build a standalone RPC client for the **same node** the clients use,
+    /// for questions that need no client store: the ingest and executor
+    /// adapters' direct lookups, the spend watch, the wallet door, the maker
+    /// gateway and the start-up genesis read. Synchronous: constructing a
+    /// gRPC client / cloning a mock handle does no I/O.
     fn rpc(&self) -> Result<Arc<dyn NodeRpcClient>>;
 }

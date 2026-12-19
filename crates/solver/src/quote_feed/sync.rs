@@ -251,6 +251,7 @@ impl FeedHealth {
         }
     }
 
+    #[cfg(test)]
     pub fn phase(&self) -> Phase {
         match self.phase.load(Ordering::Relaxed) {
             0 => Phase::Waiting,

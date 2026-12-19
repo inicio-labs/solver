@@ -14,7 +14,7 @@ pub mod select;
 pub mod server;
 
 pub use routing::Routing;
-pub use select::{select_notes, Pair, Pick, Quote, Rate};
+pub use select::{select_notes, Pair, Quote};
 pub use server::{spawn_router_thread, RouterConfig};
 
 use crate::types::{Amount, OrderId, TokenId};

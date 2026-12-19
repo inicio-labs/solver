@@ -32,8 +32,6 @@ miden-client = { workspace = true }
 miden-client-sqlite-store = { workspace = true }
 miden-protocol.workspace = true
 miden-standards.workspace = true
-miden-core.workspace = true
-miden-crypto.workspace = true
 tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "signal"] }
 tokio-util = { version = "0.7", default-features = false, features = ["rt"] }
 rand = "0.9"
@@ -42,10 +40,6 @@ async-trait = "0.1"
 clap = { version = "4", default-features = false, features = ["std", "help", "usage", "error-context", "env"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "json", "ansi", "std"] }
-
-[dev-dependencies]
-consume-script = { path = "crates/consume-script" }
-miden-testing.workspace = true
 
 # The integration tests prove real Miden transactions. With an unoptimised
 # prover they take well over an hour on CI. Optimise dependencies only: our own

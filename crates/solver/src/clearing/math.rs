@@ -82,6 +82,7 @@ pub(crate) fn ppm_floor(gross: U256, rate_ppm: u32) -> Result<U256, ClearingErro
 }
 
 impl BatchPrice {
+    #[cfg(test)]
     pub fn from_ratio(quote_units: u64, base_units: u64) -> Result<Self, ClearingError> {
         Self::new(U256::from(quote_units), U256::from(base_units))
     }

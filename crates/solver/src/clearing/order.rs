@@ -8,7 +8,7 @@ use miden_standards::note::PswapNote;
 use ruint::aliases::U256;
 
 use crate::maker::MakerTag;
-use crate::types::{now_unix, BookOrder, FilledNote, UnixSecs};
+use crate::types::{BookOrder, FilledNote, UnixSecs};
 
 use super::config::PPM_DENOMINATOR;
 use super::math::{checked_mul, mul_div_ceil, mul_div_floor, ppm_floor, to_asset_amount};
@@ -76,8 +76,13 @@ pub struct Order {
 }
 
 impl Order {
+    #[cfg(test)]
     pub fn from_note(note: &Note, priority_sequence: u64) -> Result<Self, ClearingError> {
-        Self::new(Arc::new(note.clone()), priority_sequence, now_unix())
+        Self::new(
+            Arc::new(note.clone()),
+            priority_sequence,
+            crate::types::now_unix(),
+        )
     }
 
     fn new(

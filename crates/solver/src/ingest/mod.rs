@@ -5,5 +5,5 @@
 mod error;
 mod ingest;
 pub(crate) use error::client_error_detail;
-pub use error::{ChainError, ChainResult, IngestError};
+pub use error::{ChainError, ChainResult};
 pub use ingest::*;

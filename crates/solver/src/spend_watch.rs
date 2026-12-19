@@ -490,6 +490,7 @@ pub fn spends_found() -> u64 {
     SPENDS_FOUND.load(Ordering::Relaxed)
 }
 
+#[cfg(test)]
 /// Orders `source` changed to spent since the process started.
 pub fn orders_spent(source: SpendSource) -> u64 {
     ORDERS_SPENT[source as usize].load(Ordering::Relaxed)

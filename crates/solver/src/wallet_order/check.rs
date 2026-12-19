@@ -9,7 +9,7 @@ use miden_protocol::asset::FungibleAsset;
 use miden_protocol::crypto::utils::{
     BudgetedReader, ByteReader, Deserializable, DeserializationError, SliceReader,
 };
-use miden_protocol::note::{Note, NoteId, NoteType};
+use miden_protocol::note::{Note, NoteId};
 use miden_standards::note::PswapNote;
 
 use crate::types::TokenId;
@@ -25,7 +25,6 @@ const DECODE_BUDGET: usize = 64 * 1024;
 pub struct CheckedNote {
     pub note: Note,
     pub id: NoteId,
-    pub note_type: NoteType,
     /// `(offered token, requested token)`.
     pub pair: (TokenId, TokenId),
 }
@@ -95,7 +94,6 @@ pub fn check_structure(bytes: &[u8], solver_id: AccountId) -> Result<CheckedNote
     }
     Ok(CheckedNote {
         id: note.id(),
-        note_type: pswap.note_type(),
         pair: (offered.faucet_id(), requested.faucet_id()),
         note,
     })
@@ -137,7 +135,6 @@ mod tests {
             );
             let checked = check_structure(&bytes, solver()).unwrap();
             assert_eq!(checked.id, note.id());
-            assert_eq!(checked.note_type, note_type);
             let a: AccountId = ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET.try_into().unwrap();
             let b: AccountId = ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET_1.try_into().unwrap();
             assert_eq!(checked.pair, (a, b));

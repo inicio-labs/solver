@@ -120,14 +120,8 @@ pub enum OrderError {
 /// An order extracted from a PSWAP note.
 #[derive(Debug, Clone)]
 pub struct Order {
-    pub note: Note,
-    pub offered_faucet_id: AccountId,
     pub offered_amount: u64,
-    pub requested_faucet_id: AccountId,
     pub requested_amount: u64,
-    /// Per-fill floor from the note (`0` = none): the script rejects a
-    /// consumption whose total fill is below `min(min_fill_step, requested_amount)`.
-    pub min_fill_step: u64,
     pub creator_id: AccountId,
 }
 
@@ -135,16 +129,9 @@ impl Order {
     pub fn from_note(note: &Note) -> Result<Self, OrderError> {
         let pswap = PswapNote::try_from(note)?;
 
-        let offered_asset = pswap.offered_asset();
-        let offered_faucet_id = offered_asset.faucet_id();
-        let offered_amount: u64 = offered_asset.amount().into();
-
-        let requested_asset = pswap.storage().min_requested_asset();
-        let requested_faucet_id = requested_asset.faucet_id();
-        let requested_amount: u64 = requested_asset.amount().into();
-
+        let offered_amount: u64 = pswap.offered_asset().amount().into();
+        let requested_amount: u64 = pswap.storage().min_requested_asset().amount().into();
         let creator_id = pswap.storage().creator_account_id();
-        let min_fill_step = pswap.storage().min_fill_step().as_u64();
 
         if offered_amount == 0 || requested_amount == 0 {
             return Err(OrderError::ZeroAmount {
@@ -154,12 +141,8 @@ impl Order {
         }
 
         Ok(Order {
-            note: note.clone(),
-            offered_faucet_id,
             offered_amount,
-            requested_faucet_id,
             requested_amount,
-            min_fill_step,
             creator_id,
         })
     }

@@ -6,5 +6,4 @@ mod error;
 mod executor;
 pub(crate) mod metrics;
 mod refusal;
-pub use error::{BatchError, ExecResult, ExecutorError};
 pub use executor::*;

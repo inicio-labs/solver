@@ -13,7 +13,6 @@ miden-client = { workspace = true }
 miden-client-sqlite-store = { workspace = true }
 miden-protocol.workspace = true
 miden-standards.workspace = true
-miden-core.workspace = true
 anyhow = "1.0"
 async-trait = "0.1"
 tokio = { version = "1.40", features = ["macros", "time", "sync", "rt-multi-thread", "net"] }
@@ -69,7 +68,6 @@ tonic-prost-build = "0.14"
 libc = "0.2"
 
 [dev-dependencies]
-miden-crypto.workspace = true
 axum-test = "20"
 wiremock = "0.6"
 # Re-enable the `testing` feature on miden-client AND miden-protocol for the

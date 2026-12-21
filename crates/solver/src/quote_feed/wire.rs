@@ -111,6 +111,7 @@ impl<M: Message + Default> Decoder<M> {
         Ok(Some(frame))
     }
 
+    #[cfg(test)]
     /// Bytes received that are not a whole frame yet.
     pub fn buffered(&self) -> usize {
         self.buf.len() - self.at

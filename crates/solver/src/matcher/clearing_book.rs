@@ -391,10 +391,10 @@ impl ClearingBook {
 mod tests {
     use super::*;
     use crate::book_feed::{BookCopy, BookEntry, OrderState};
+    use crate::matcher::error::MatcherError;
     use crate::matcher::matcher::run_matcher;
     use crate::matcher::matcher::{run_worker, ClearingRuntime};
     use crate::matcher::test_ticks::{after_first_tick, after_next_tick};
-    use crate::matcher::MatcherError;
     use crate::types::{now_millis, ExecutionBatch};
     use miden_protocol::asset::{AssetAmount, FungibleAsset};
     use miden_protocol::crypto::rand::{FeltRng, RandomCoin};

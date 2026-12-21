@@ -17,7 +17,4 @@ pub(crate) use order::pswap_payout;
 pub use order::Order;
 pub use order::RateKey;
 pub(crate) use order::{eligible_units, full_fill_fee, MatchOrder, OrderKey, OrderSide};
-pub use types::{
-    BatchPrice, CandidatePlan, ClearingError, ClearingOutcome, InvalidOrderReason, OrderExecution,
-    PairAmounts, SettlementPlan, SkipReason, SolverAccruals,
-};
+pub use types::{BatchPrice, ClearingError, ClearingOutcome, PairAmounts, SkipReason};

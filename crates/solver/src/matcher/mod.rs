@@ -2,13 +2,12 @@
 //! submodule and re-exports its public surface.
 
 pub(crate) mod clearing_book;
-mod maker_index;
 mod error;
+mod maker_index;
 mod matcher;
 #[cfg(test)]
 mod quote_parity;
 pub(crate) use clearing_book::ClearingBootstrap;
-pub use error::MatcherError;
 pub use matcher::*;
 
 /// With time paused the matcher ticks at 0 s, 1 s, 2 s and so on: these

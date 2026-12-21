@@ -85,30 +85,6 @@ impl CutoffScope {
             direction: direction_key(offered, requested),
         }
     }
-
-    /// Whether an order with these keys (see [`OrderKeys`]) is in this scope.
-    pub fn covers(&self, market: &[u8], direction: &[u8]) -> bool {
-        (self.market.is_empty() || self.market == market)
-            && (self.direction.is_empty() || self.direction == direction)
-    }
-
-    /// Match an order's offered/requested tokens without allocating keys.
-    pub fn covers_pair(&self, offered: TokenId, requested: TokenId) -> bool {
-        let offered = offered.to_bytes();
-        let requested = requested.to_bytes();
-        let (first, second) = if offered <= requested {
-            (&offered[..], &requested[..])
-        } else {
-            (&requested[..], &offered[..])
-        };
-        let equals_pair = |key: &[u8], a: &[u8], b: &[u8]| {
-            key.iter()
-                .copied()
-                .eq(a.iter().copied().chain(b.iter().copied()))
-        };
-        (self.market.is_empty() || equals_pair(&self.market, first, second))
-            && (self.direction.is_empty() || equals_pair(&self.direction, &offered, &requested))
-    }
 }
 
 /// A committed maker change, sent with book changes in commit order.
@@ -349,30 +325,6 @@ pub enum CommandReply {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use miden_protocol::account::AccountId;
-    use miden_protocol::testing::account_id::{
-        ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET, ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET_1,
-    };
-
-    #[test]
-    fn scopes_cover_their_market_and_direction_only() {
-        let x = AccountId::try_from(ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET).unwrap();
-        let y = AccountId::try_from(ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET_1).unwrap();
-        let covers = |scope: CutoffScope, offered, requested| {
-            let stored = scope.covers(
-                &market_key(offered, requested),
-                &direction_key(offered, requested),
-            );
-            assert_eq!(scope.covers_pair(offered, requested), stored);
-            stored
-        };
-        assert!(covers(CutoffScope::all(), x, y));
-        assert!(covers(CutoffScope::market(y, x), x, y));
-        assert!(covers(CutoffScope::market(x, y), y, x));
-        assert!(covers(CutoffScope::direction(x, y), x, y));
-        assert!(!covers(CutoffScope::direction(x, y), y, x));
-        assert!(!covers(CutoffScope::market(x, x), x, y));
-    }
 
     #[test]
     fn headers_that_would_violate_a_constraint_are_rejected() {

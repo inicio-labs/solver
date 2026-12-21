@@ -48,6 +48,7 @@ pub struct Arrival {
 }
 
 impl Arrival {
+    #[cfg(test)]
     pub fn now(delay: Duration) -> Self {
         Self {
             at: Instant::now(),

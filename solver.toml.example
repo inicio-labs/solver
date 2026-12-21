@@ -148,7 +148,7 @@ admin_port = 3001
 [binance]
 # A quote is usable while younger than this, measured from local receipt, for
 # clearing, swap guidance and wallet prices alike. Required: choose it per
-# deployment. At most 60000: this is what pauses clearing when both readers
+# deployment. At most 300000: this is what pauses clearing when both readers
 # stall.
 quote_ttl_ms = 2000
 # Widest accepted spread, 10_000 × (ask − bid) / mid, inclusive. Required.

@@ -184,7 +184,7 @@ pub struct AcceptGate {
 }
 
 impl AcceptGate {
-    /// `fresh_block` is the watcher's latest synced block if it was read from
+    /// `fresh_block` is the watcher's latest block read if it was read from
     /// the chain recently enough, else `None`.
     pub fn new(
         owner_epoch: i64,

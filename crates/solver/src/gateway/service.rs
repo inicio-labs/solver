@@ -11,11 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
-use miden_client::builder::ClientBuilder;
-use miden_client::keystore::FilesystemKeyStore;
 use miden_client::rpc::NodeRpcClient;
-use miden_client::Client;
-use miden_client_sqlite_store::ClientBuilderSqliteExt;
 use miden_protocol::account::AccountId;
 use miden_protocol::crypto::utils::{Deserializable, Serializable};
 use miden_protocol::note::Note;
@@ -33,7 +29,7 @@ use super::intake::{run_intake, IntakeSender};
 use super::metrics::{self, Calls, CALLS};
 use super::proto::maker_gateway_server::{MakerGateway, MakerGatewayServer};
 use super::proto::{self, command_reply};
-use super::watcher::{run_watcher, SdkTracker, SyncedHeight, Watcher};
+use super::watcher::{run_watcher, DirectTracker, SyncedHeight, Watcher};
 use crate::db::{maker_db, DbPool};
 use crate::maker::EventWake;
 use crate::maker::{
@@ -567,26 +563,9 @@ pub fn spawn_gateway_thread(
                         return;
                     }
                 };
-                let maker_client: Client<FilesystemKeyStore> = match ClientBuilder::new()
-                    .rpc(rpc.clone())
-                    .sqlite_store(cfg.maker_store_path.clone())
-                    .build()
-                    .await
-                {
-                    Ok(client) => client,
-                    Err(error) => {
-                        let _ = ready_tx.send(Err(anyhow!("maker note client: {error}")));
-                        cancel.cancel();
-                        return;
-                    }
-                };
                 let (intake, queues) = IntakeSender::new(cfg.cancel_queue, cfg.submit_queue);
-                let watcher = Watcher::new(
-                    pool.clone(),
-                    SdkTracker::new(maker_client, rpc),
-                    book_tx.clone(),
-                )
-                .with_cap(cfg.unconfirmed_cap);
+                let watcher = Watcher::new(pool.clone(), DirectTracker::new(rpc), book_tx.clone())
+                    .with_cap(cfg.unconfirmed_cap);
                 let mut session = pool.intake_session();
                 if cfg.live_at_accept {
                     let height = watcher.synced_height();
@@ -1250,12 +1229,10 @@ mod tests {
     async fn the_gateway_thread_starts_and_stops_with_the_solver() {
         let db = TestDb::new().await.unwrap();
         let cancel = CancellationToken::new();
-        let store_dir = tempfile::tempdir().unwrap();
         let cfg = |port| GatewayConfig {
             bind: "127.0.0.1".into(),
             port,
             watch_interval: std::time::Duration::from_millis(50),
-            maker_store_path: store_dir.path().join(format!("maker-{port}.sqlite3")),
             markets: HashSet::new(),
             round_submits: 10,
             submit_queue: 4,

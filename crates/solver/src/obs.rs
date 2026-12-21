@@ -431,7 +431,8 @@ fn append_maker_metrics(body: &mut String, watcher: Option<WatcherGauges>) {
              solver_maker_unconfirmed_orders {}\n\
              solver_maker_oldest_unconfirmed_order_age_seconds {}\n\
              solver_maker_waiting_orders {}\n\
-             solver_maker_watcher_unobserved_notes {}",
+             solver_maker_watcher_unobserved_notes {}\n\
+             solver_maker_watcher_round_seconds {}",
             gauges.synced_block,
             gauges.read_age_secs,
             gauges.pending_lineages,
@@ -439,7 +440,8 @@ fn append_maker_metrics(body: &mut String, watcher: Option<WatcherGauges>) {
             gauges.unconfirmed,
             gauges.oldest_unconfirmed_age_secs,
             gauges.waiting,
-            gauges.unobserved
+            gauges.unobserved,
+            gauges.round_secs
         );
     }
 }
@@ -728,6 +730,7 @@ mod tests {
                 oldest_unconfirmed_age_secs: 4.5,
                 waiting: 1,
                 unobserved: 0,
+                round_secs: 0.25,
             }),
         );
         assert_eq!(
@@ -739,7 +742,8 @@ mod tests {
              solver_maker_unconfirmed_orders 2\n\
              solver_maker_oldest_unconfirmed_order_age_seconds 4.5\n\
              solver_maker_waiting_orders 1\n\
-             solver_maker_watcher_unobserved_notes 0\n"
+             solver_maker_watcher_unobserved_notes 0\n\
+             solver_maker_watcher_round_seconds 0.25\n"
         );
         // With the gateway disabled no watcher runs, and the lines are absent.
         let mut empty = String::new();

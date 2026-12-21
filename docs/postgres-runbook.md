@@ -192,7 +192,8 @@ wait and duration histograms, timeout/deadlock counters, connection, writer
 ownership and fatal-shutdown gauges, channel remaining capacity, skipped
 matching ticks, settlement refusals by node code, dropped settlements, and
 released inputs; with the maker gateway enabled, also the maker-note
-watcher's synced block and read age and the pending submissions it waits on
+watcher's last block read, its read age, its round time and the pending
+submissions it waits on
 (see the README's Observability section). These are all held in memory: a
 scrape reads no database.
 Scrape PostgreSQL statistics separately for order/attempt counts and server
@@ -283,9 +284,10 @@ It closes every such order, sends each maker `OrderStatus CANCELLED` (`note_not_
 - `solver_maker_cap_cancels_total` rising: notes that never arrive.
 - `solver_executor_settlements_dropped_total{unconfirmed_maker_input="true"}` above 0: a maker transaction dropped from the mempool took our settlement with it.
 - `solver_executor_settlement_conflicts_total{kind="unreadable"}` or `{kind="unknown_notes_unmatched"}` above 0: the node words its refusals differently; every unconfirmed order now waits. On every node upgrade, re-capture the text: start the node's local network and run `SOLVER_LOCAL_NODE_WRITE_FIXTURE=1 cargo test -p solver --test local_node_018 -- --ignored --test-threads=1`, which rewrites `tests/fixtures/node-0.18-refusals.json` for the parser's unit test.
-- `solver_maker_watcher_block_read_age_seconds` above 10 for long: every order takes the confirmed path (`solver_maker_accept_fallbacks_total{reason="watcher_stale"}`).
+- `solver_maker_watcher_block_read_age_seconds` above 10 for long: every order takes the confirmed path (`solver_maker_accept_fallbacks_total{reason="watcher_stale"}`). Alert on that counter rising, not only on the age: the age is sampled at scrape and can look fine between slow rounds.
+- `solver_maker_watcher_round_seconds` above 2 for long: the node answers slowly, or many notes are pending (one note lookup per `note_ids_limit` pending notes, usually 100). Check `solver_maker_pending_lineages`. A round costs the same after any uptime; it does not grow with orders already decided.
 - Several makers' unknown-note refusals at once: the node lost its mempool (a restart). Their orders wait, and return when their notes land or are capped.
-- `solver_maker_watcher_unobserved_notes` above 0 for long: notes the watcher can't read. Unconfirmed ones are still decided by the cap's lookup; activated ones go unwatched for spends until they read again.
+- `solver_maker_watcher_unobserved_notes` above 0 for long: notes the node's answer can't be read for. They get no decision, so unconfirmed ones are not capped either until they read again.
 
 **Queries** join on root rows (`orders.note_id = maker_lineages.note_id`): unconfirmed orders are `maker_lineages` rows with `accept_block IS NOT NULL AND state = 'pending'`; `waiting` orders have `orders.status = 'waiting'`.
 

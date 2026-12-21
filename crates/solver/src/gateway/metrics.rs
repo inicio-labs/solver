@@ -372,13 +372,13 @@ mod tests {
         count(CAP_CANCELS, maker);
         count(CAP_CANCELS, maker);
         count_fallback(maker, AcceptFallback::WatcherStale);
-        count_activation(maker, "lookup");
+        count_activation(maker, "watcher");
         let mut body = String::new();
         render(&mut body);
         for line in [
             "solver_maker_cap_cancels_total{maker_id=\"9000001\"} 2",
             "solver_maker_accept_fallbacks_total{maker_id=\"9000001\",reason=\"watcher_stale\"} 1",
-            "solver_maker_unconfirmed_activations_total{maker_id=\"9000001\",via=\"lookup\"} 1",
+            "solver_maker_unconfirmed_activations_total{maker_id=\"9000001\",via=\"watcher\"} 1",
         ] {
             assert!(body.lines().any(|l| l == line), "{line} missing:\n{body}");
         }

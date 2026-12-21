@@ -31,6 +31,8 @@ use miden_client_sqlite_store::ClientBuilderSqliteExt;
 use miden_protocol::account::AccountId;
 use miden_protocol::block::BlockNumber;
 use miden_protocol::crypto::dsa::eddsa_25519_sha512::KeyExchangeKey;
+use miden_protocol::crypto::utils::Deserializable;
+use miden_protocol::transaction::TransactionId;
 use miden_testing::MockChain;
 use tempfile::TempDir;
 
@@ -272,14 +274,20 @@ impl solver::ClientFactory for FailingExecutorFactory {
     }
 }
 
-/// Wait for the executor to finish proving and submit a settlement before the
-/// test advances the mock chain. Proving empty blocks while the executor works
-/// can pass the transaction's expiry height before it is submitted.
+/// Wait until the executor has proven a settlement and journaled it as sent,
+/// and return its transaction ID. Wait before advancing the mock chain:
+/// proving empty blocks while the executor works can pass the transaction's
+/// expiry height before it is submitted.
+///
+/// The attempt is journaled as sent just before the executor hands the
+/// transaction to the node, so the node may not hold it yet when this
+/// returns: commit it with [`prove_until_included`], not a single
+/// `prove_block`.
 pub async fn wait_for_submitted_settlement<F>(
     db_url: &str,
     max_wait: Duration,
     solver_stopped: F,
-) -> Result<()>
+) -> Result<TransactionId>
 where
     F: Fn() -> bool,
 {
@@ -289,28 +297,57 @@ where
             return Err(anyhow!("solver stopped before submitting the settlement"));
         }
         let url = db_url.to_owned();
-        let submitted = tokio::task::spawn_blocking(move || -> Result<bool> {
+        let sent = tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>> {
             use solver::db::postgres_schema::settlement_attempts;
 
             let mut conn = solver::db::postgres_migrations::connect(&url)?;
-            // An attempt leaves `proving` only after its proof, immediately
-            // before submission; it cannot be confirmed (and deleted) until
-            // the test advances the mock chain.
-            let count: i64 = settlement_attempts::table
+            // An attempt leaves `proving` only after its proof; it cannot be
+            // confirmed (and deleted) until the test advances the mock chain.
+            Ok(settlement_attempts::table
                 .filter(settlement_attempts::status.ne("proving"))
-                .count()
-                .get_result(&mut conn)?;
-            Ok(count > 0)
+                .select(settlement_attempts::tx_id)
+                .first(&mut conn)
+                .optional()?)
         })
         .await??;
-        if submitted {
-            return Ok(());
+        if let Some(tx_id) = sent {
+            return Ok(TransactionId::read_from_bytes(&tx_id)?);
         }
         if started.elapsed() >= max_wait {
             return Err(anyhow!("settlement was not submitted within {max_wait:?}"));
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
+}
+
+/// Blocks [`prove_until_included`] proves at most: well inside the
+/// settlement's 20-block validity window.
+const MAX_BLOCKS_FOR_SETTLEMENT: usize = 9;
+
+/// Prove blocks until one holds transaction `tx`, one block every two seconds.
+/// The executor submits a settlement just after journaling it as sent, and a
+/// restarted executor resubmits a journaled one at its next verification, so
+/// the first block can come too early.
+pub async fn prove_until_included(rpc: &MockRpcApi, tx: TransactionId) -> Result<()> {
+    for _ in 0..MAX_BLOCKS_FOR_SETTLEMENT {
+        rpc.prove_block();
+        let included = rpc.mock_chain.read().proven_blocks().iter().any(|block| {
+            block
+                .body()
+                .transactions()
+                .as_slice()
+                .iter()
+                .any(|header| header.id() == tx)
+        });
+        if included {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    Err(anyhow!(
+        "settlement {} was in none of {MAX_BLOCKS_FOR_SETTLEMENT} blocks",
+        tx.to_hex()
+    ))
 }
 
 /// Poll for a chain-state predicate, deterministically driving virtual time

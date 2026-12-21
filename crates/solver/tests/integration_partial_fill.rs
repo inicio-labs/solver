@@ -22,8 +22,8 @@ use solver::config::{RpcConfig, SolverAccountConfig, SolverConfig};
 use tokio_util::sync::CancellationToken;
 
 use common::{
-    build_test_client, temp_paths, vault_balance, wait_for_submitted_settlement, MockClientFactory,
-    PgSchema,
+    build_test_client, prove_until_included, temp_paths, vault_balance,
+    wait_for_submitted_settlement, MockClientFactory, PgSchema,
 };
 
 async fn remainder_state(
@@ -226,24 +226,14 @@ async fn partial_fill_repro() -> Result<()> {
             let ibtc_id = ibtc.id();
             let initial = rpc.mock_chain.read().committed_notes().len();
             let verdict: Result<()> = async {
-                wait_for_submitted_settlement(
+                let settlement = wait_for_submitted_settlement(
                     &pg.url,
                     std::time::Duration::from_secs(900),
                     || solver_handle.is_finished(),
                 )
                 .await?;
-                // The settlement is journaled before it is broadcast, so the
-                // executor may not have submitted it yet: prove blocks until
-                // its notes land. Far fewer than its 20-block validity window.
-                let mut committed = rpc.mock_chain.read().committed_notes().len();
-                for _ in 0..10 {
-                    rpc.prove_block();
-                    committed = rpc.mock_chain.read().committed_notes().len();
-                    if committed >= initial + 2 {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                }
+                prove_until_included(&rpc, settlement).await?;
+                let committed = rpc.mock_chain.read().committed_notes().len();
                 if committed < initial + 2 {
                     bail!("partial settlement produced fewer than two payback notes: committed={committed}, before={initial}");
                 }

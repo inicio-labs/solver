@@ -30,8 +30,8 @@ use solver::config::{RpcConfig, SolverAccountConfig, SolverConfig};
 use tokio_util::sync::CancellationToken;
 
 use common::{
-    build_test_client, count_orders, temp_paths, vault_balance, wait_for_submitted_settlement,
-    MockClientFactory, PgSchema,
+    build_test_client, count_orders, prove_until_included, temp_paths, vault_balance,
+    wait_for_submitted_settlement, MockClientFactory, PgSchema,
 };
 
 /// Fungible amounts of `faucet` in the chain's committed notes, largest
@@ -248,11 +248,13 @@ async fn a_band_settles_at_the_makers_ask_where_the_mid_never_trades() -> Result
                 })
             };
             let phase_2: Result<()> = async {
-                wait_for_submitted_settlement(&pg.url, std::time::Duration::from_secs(900), || {
-                    solver_handle.is_finished()
-                })
+                let settlement = wait_for_submitted_settlement(
+                    &pg.url,
+                    std::time::Duration::from_secs(900),
+                    || solver_handle.is_finished(),
+                )
                 .await?;
-                rpc.prove_block();
+                prove_until_included(&rpc, settlement).await?;
                 let chain = rpc.mock_chain.read();
                 let grown = chain.committed_notes().len() - initial_committed;
                 if grown < 2 {

@@ -33,8 +33,8 @@ use solver::config::{RpcConfig, SolverAccountConfig, SolverConfig};
 use tokio_util::sync::CancellationToken;
 
 use common::{
-    build_test_client, temp_paths, vault_balance, wait_for_submitted_settlement, MockClientFactory,
-    PgSchema,
+    build_test_client, prove_until_included, temp_paths, vault_balance,
+    wait_for_submitted_settlement, MockClientFactory, PgSchema,
 };
 
 #[derive(QueryableByName)]
@@ -361,9 +361,11 @@ async fn three_user_direct_matching() -> Result<()> {
             let usdc_id = usdc.id();
             let initial_committed_count = rpc.mock_chain.read().committed_notes().len();
             let wait_result: Result<()> = async {
-                wait_for_submitted_settlement(&pg.url, std::time::Duration::from_secs(900), || {
-                    solver_handle.is_finished()
-                })
+                let settlement = wait_for_submitted_settlement(
+                    &pg.url,
+                    std::time::Duration::from_secs(900),
+                    || solver_handle.is_finished(),
+                )
                 .await?;
 
                 // Restart after submission but before the mock chain confirms
@@ -390,7 +392,10 @@ async fn three_user_direct_matching() -> Result<()> {
                     if restarted.is_finished() {
                         anyhow::bail!("restarted solver exited before chain confirmation");
                     }
-                    rpc.prove_block();
+                    // The first solver may have stopped between journaling
+                    // the attempt and sending it; then the restarted one
+                    // resubmits it.
+                    prove_until_included(&rpc, settlement).await?;
                     let chain = rpc.mock_chain.read();
                     if vault_balance(&chain, solver_id, usdc_id) < 20
                         || chain.committed_notes().len() < initial_committed_count + 2

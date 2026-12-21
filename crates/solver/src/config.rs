@@ -228,7 +228,7 @@ pub struct AssetPairConfig {
     #[serde(default)]
     pub band_bps: u16,
     /// The pair's own quote freshness; without it `binance.quote_ttl_ms`.
-    /// The same 60 s cap applies.
+    /// The same 300 s cap applies.
     #[serde(default)]
     pub quote_ttl_ms: Option<u64>,
     /// The size the price API quotes `/v2/pair-price` at on a pair with a

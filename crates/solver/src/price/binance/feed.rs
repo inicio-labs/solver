@@ -97,7 +97,7 @@ pub struct BinanceConfig {
     pub rest_endpoint: String,
     /// A quote is usable, for clearing, swap guidance and wallet prices alike,
     /// while younger than this, measured from local receipt. Required; at most
-    /// 60 s, since this is what pauses clearing when both readers stall.
+    /// 300 s, since this is what pauses clearing when both readers stall.
     #[serde(rename = "quote_ttl_ms", with = "duration::ms")]
     pub quote_ttl: Duration,
     /// Widest accepted spread, `10_000 × (ask − bid) / mid`, inclusive. A

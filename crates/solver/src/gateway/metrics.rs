@@ -20,6 +20,9 @@ pub(crate) const SENT_TO_WAITING: &str = "solver_maker_sent_to_waiting_total";
 pub(crate) const WAITING_RETURNED: &str = "solver_maker_waiting_returned_total";
 /// Orders the cap cancelled: `note_not_received`.
 pub(crate) const CAP_CANCELS: &str = "solver_maker_cap_cancels_total";
+/// Orders closed because their note's lookup did not decode for the cap's
+/// whole window while other notes read: `note_not_received`.
+pub(crate) const UNREADABLE_CANCELS: &str = "solver_maker_unreadable_cancels_total";
 /// Submits with less than the settlement buffer left before their expiry
 /// (ADR 0009): accepted, but the matcher never chooses them.
 pub(crate) const SUBMITS_NEAR_EXPIRY: &str = "solver_maker_submits_near_expiry_total";
@@ -372,13 +375,13 @@ mod tests {
         count(CAP_CANCELS, maker);
         count(CAP_CANCELS, maker);
         count_fallback(maker, AcceptFallback::WatcherStale);
-        count_activation(maker, "lookup");
+        count_activation(maker, "watcher");
         let mut body = String::new();
         render(&mut body);
         for line in [
             "solver_maker_cap_cancels_total{maker_id=\"9000001\"} 2",
             "solver_maker_accept_fallbacks_total{maker_id=\"9000001\",reason=\"watcher_stale\"} 1",
-            "solver_maker_unconfirmed_activations_total{maker_id=\"9000001\",via=\"lookup\"} 1",
+            "solver_maker_unconfirmed_activations_total{maker_id=\"9000001\",via=\"watcher\"} 1",
         ] {
             assert!(body.lines().any(|l| l == line), "{line} missing:\n{body}");
         }

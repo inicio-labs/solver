@@ -387,10 +387,11 @@ clears crossing orders between the two tokens automatically.
   Suggested alerts: the oldest unfinished age over a few minutes (the executor is stuck; nothing settles); the oldest matched age over a few minutes while settlements still confirm (one order keeps failing); matched orders waiting and no confirmation in 10 minutes; failures (released plus failed before submission) over a quarter of attempts in 10 minutes.
 
   Maker gateway, published by the maker-note watcher after each successful round, so a scrape reads no database; absent when the gateway is disabled:
-  - `solver_maker_watcher_synced_block` and `solver_maker_watcher_block_read_age_seconds`: the block the last successful round synced to, and how long ago that round started reading the chain (counted from the watcher's start until the first one succeeds).
+  - `solver_maker_watcher_synced_block` and `solver_maker_watcher_block_read_age_seconds`: the chain tip the last successful round read, and how long ago that round started reading the chain (counted from the watcher's start until the first one succeeds).
+  - `solver_maker_watcher_round_seconds`: how long the last successful round took, from reading the pending notes to committing its decisions. It depends on the pending notes only (one note lookup per `note_ids_limit` of them), not on uptime.
   - `solver_maker_pending_lineages` and `solver_maker_oldest_pending_lineage_age_seconds`: submitted orders whose note the watcher has not resolved yet, and the age of the oldest by the database clock.
   - `solver_maker_unconfirmed_orders`, `solver_maker_oldest_unconfirmed_order_age_seconds` and `solver_maker_waiting_orders`: of those, orders that went live at accept and can still trade, wait or settle (not cancelled by their maker), the oldest one's age, and those waiting out of the book for their note. The solver refuses to start with the gateway off while the first is above 0.
-  - `solver_maker_watcher_unobserved_notes`: notes the last round could not look up or import; they are retried every round.
+  - `solver_maker_watcher_unobserved_notes`: notes the last round could not read the node's answer for; they are retried every round, each alone.
 
   Calls and books, per maker:
   - `solver_gateway_requests_total{method,code,maker_id}`: every gateway call, counted once when its handler answers. `method` is the RPC in snake case (`submit_order`, `cancel_all`, `cancel_order`, `heartbeat`, `stream_events`, `list_active_maker_orders`, `get_command`); `code` is the gRPC code in snake case (`ok`, `invalid_argument`, `unauthenticated`, `already_exists`, `unavailable`, ...); `maker_id` is `unknown` until an API key is accepted. Submits that went through are `submit_order` with `ok` (an exact retry counts again); a stream counts when it opens. A request the server refuses before the handler (for example over the size limit) is not counted.
@@ -401,9 +402,9 @@ clears crossing orders between the two tokens automatically.
 
   Self-trade prevention at submit ([ADR 0009](docs/adr/0009-self-trade-prevention-at-submit.md)), per maker (`{maker_id}`), counted after each intake commit: `solver_maker_stp_on_submit_cancels_total{loser}` (`older`: an order cancelled by a crossing submit with a higher seq, including one held by a settlement, which that settlement may still fill; `entering`: a submit that lost to a newer crossing order, which it arrived after or in the same round as), `solver_maker_submits_dead_on_arrival_total{reason}` (`cancelled`, `cut_off`: a submit its maker had already stopped) and `solver_maker_stp_newer_rows_total` (orders of the maker on the pair with a higher seq than a submit's, read by its round beyond the round's own: a steady trickle is normal with several senders or retries). A submit with more than 1,000 of its maker's orders on the pair above its seq is refused with `FAILED_PRECONDITION` before it is claimed (counted in `solver_gateway_requests_total{method="submit_order",code="failed_precondition"}`), so one round never reads a long history: the sign of a seq counter gone backwards. `solver_maker_submits_near_expiry_total` counts, for every accepted submit (a replayed reply is not counted again), one with less than `maker_settlement_buffer_ms` left before its expiry: accepted, never chosen. `solver_executor_reservation_stopped_input_total` counts reservations refused because an input got a stop row after the matcher chose it (a `CancelOrder` or self-trade prevention), not a `CancelAll` cutoff. Per-maker counters appear at their first increment.
 
-  Live at accept, per maker (`{maker_id}`), counted after each commit: `solver_maker_live_at_accept_total`, `solver_maker_accept_fallbacks_total{reason}` (`watcher_stale`), `solver_maker_unknown_notes_named_total`, `solver_maker_sent_to_waiting_total`, `solver_maker_waiting_returned_total`, `solver_maker_cap_cancels_total` and `solver_maker_unconfirmed_activations_total{via}` (`watcher`, `lookup`, `settlement`). Alerts for these are in the [runbook](docs/postgres-runbook.md#maker-orders-live-at-accept).
+  Live at accept, per maker (`{maker_id}`), counted after each commit: `solver_maker_live_at_accept_total`, `solver_maker_accept_fallbacks_total{reason}` (`watcher_stale`), `solver_maker_unknown_notes_named_total`, `solver_maker_sent_to_waiting_total`, `solver_maker_waiting_returned_total`, `solver_maker_cap_cancels_total`, `solver_maker_unreadable_cancels_total` (closed after the node's answer for their note did not decode for the cap's window) and `solver_maker_unconfirmed_activations_total{via}` (`watcher`, `settlement`). Alerts for these are in the [runbook](docs/postgres-runbook.md#maker-orders-live-at-accept).
 
-  Suggested alerts: `solver_maker_watcher_block_read_age_seconds > 30` for 2 minutes (no successful watcher round); `changes(solver_maker_watcher_synced_block[5m]) == 0` (the chain or the watcher's view of it is stuck); `solver_maker_pending_lineages` growing for an hour (submissions whose note never lands are never cleaned up; the oldest age then stays high); `increase(solver_executor_settlements_dropped_total[10m]) > 0` (each drop stalls our settlements for about 20 blocks).
+  Suggested alerts: `solver_maker_watcher_block_read_age_seconds > 30` for 2 minutes (no successful watcher round); `solver_maker_watcher_round_seconds > 2` for 10 minutes and `increase(solver_maker_accept_fallbacks_total{reason="watcher_stale"}[10m]) > 0` (rounds too slow for orders to go live at accept); `changes(solver_maker_watcher_synced_block[5m]) == 0` (the chain or the watcher's view of it is stuck); `solver_maker_pending_lineages` growing for an hour (submissions whose note never lands are never cleaned up; the oldest age then stays high); `increase(solver_executor_settlements_dropped_total[10m]) > 0` (each drop stalls our settlements for about 20 blocks).
 
 ---
 
@@ -561,14 +562,13 @@ Do this once, with the solver stopped, before the first start on 0.19:
 
 # 2. Back up the client stores, with their -wal/-shm files if present.
 #    EXECUTOR = [solver] executor_store_path, INGEST = [solver] ingest_store_path.
-#    The maker store, "$INGEST.maker.sqlite3", exists only if the maker gateway runs.
-for store in "$EXECUTOR" "$INGEST" "$INGEST.maker.sqlite3"; do
+for store in "$EXECUTOR" "$INGEST"; do
   [ -f "$store" ] && cp -p "$store"* /path/to/backup/
 done
 
 # 3. Delete the cached RPC limits in each store (needs the sqlite3 CLI,
 #    e.g. `apt-get install sqlite3`).
-for store in "$EXECUTOR" "$INGEST" "$INGEST.maker.sqlite3"; do
+for store in "$EXECUTOR" "$INGEST"; do
   [ -f "$store" ] && sqlite3 "$store" \
     "DELETE FROM settings WHERE scope = 0 AND name = 'rpc_limits';"
 done
@@ -580,3 +580,18 @@ done
 If step 3 is skipped, the solver does not start: the executor or ingest client
 fails with `failed to deserialize data from the store`. Stop it, run step 3, and
 start it again. No PostgreSQL migration is needed.
+
+### The maker watcher keeps no client store (one-time cleanup)
+
+Before this version, the maker watcher kept its own client store,
+`"$INGEST.maker.sqlite3"` (`INGEST` = `[solver] ingest_store_path`). It only grew,
+and each round got slower with it ([#139](https://github.com/inicio-labs/solver/issues/139)).
+The watcher now asks the node about each pending note directly and keeps nothing
+between rounds, so the file is no longer opened. Once the new version has started
+and `solver_maker_watcher_round_seconds` is low, delete it:
+
+```bash
+rm -f "$INGEST.maker.sqlite3" "$INGEST.maker.sqlite3-wal" "$INGEST.maker.sqlite3-shm"
+```
+
+Nothing is lost: pending orders are re-read from PostgreSQL on every round.

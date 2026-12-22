@@ -1,9 +1,9 @@
-//! Tracks maker notes with a dedicated Miden client. The SDK owns note
-//! inclusion, nullifier sync and its chain cursor; PostgreSQL owns whether an
-//! order is live and which maker events have been committed.
+//! Tracks maker notes by asking the node about each pending note every
+//! round (`DirectTracker`); PostgreSQL owns whether an order is live and
+//! which maker events have been committed.
 //!
-//! A round can be repeated after any failure. The SDK store may advance before
-//! the PostgreSQL write; pending rows are reconciled against the SDK on every
+//! A round can be repeated after any failure: nothing is kept between rounds
+//! but the last block read, and pending rows are decided again on every
 //! round, so a restart or failed write does not lose a transition. Spends of
 //! orders that have a row are the spend watch's (`crate::spend_watch`).
 
@@ -13,13 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use miden_client::keystore::FilesystemKeyStore;
-use miden_client::note::{NoteFile, NoteSyncHint};
-use miden_client::rpc::domain::note::{CommittedNote, FetchedNote};
+use miden_client::rpc::domain::note::FetchedNote;
 use miden_client::rpc::{NodeRpcClient, RpcError};
-use miden_client::store::{InputNoteRecord, NoteFilter};
-use miden_client::sync::{NoteUpdateAction, OnNoteReceived, StateSync, StateSyncInput};
-use miden_client::{Client, ClientError};
 use miden_protocol::block::BlockNumber;
 use miden_protocol::note::{Note, NoteId};
 use tokio::sync::mpsc;
@@ -44,6 +39,8 @@ static UNCONFIRMED: AtomicU64 = AtomicU64::new(0);
 static OLDEST_UNCONFIRMED_SINCE_MS: AtomicU64 = AtomicU64::new(0);
 static WAITING: AtomicU64 = AtomicU64::new(0);
 static UNOBSERVED: AtomicU64 = AtomicU64::new(0);
+// How long the last successful round took, in microseconds.
+static ROUND_MICROS: AtomicU64 = AtomicU64::new(0);
 
 /// The host-clock time of something `age_secs` old by the database clock; 0
 /// for `None`.
@@ -66,7 +63,7 @@ fn age_secs(since_ms: u64, now_ms: u64) -> f64 {
 /// What the maker-note watcher last saw, for `/metrics`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct WatcherGauges {
-    /// The block the last successful round synced to; 0 before the first.
+    /// The block the last successful round read; 0 before the first.
     pub synced_block: u64,
     /// Seconds since that round started reading the chain, or since the
     /// watcher started.
@@ -83,6 +80,9 @@ pub(crate) struct WatcherGauges {
     pub waiting: u64,
     /// Watched notes the last round could not read.
     pub unobserved: u64,
+    /// Seconds the last successful round took, from reading the pending
+    /// notes to committing its decisions.
+    pub round_secs: f64,
 }
 
 /// `None` when no watcher runs in this process (gateway disabled).
@@ -104,6 +104,7 @@ pub(crate) fn watcher_gauges() -> Option<WatcherGauges> {
         ),
         waiting: WAITING.load(Ordering::Relaxed),
         unobserved: UNOBSERVED.load(Ordering::Relaxed),
+        round_secs: ROUND_MICROS.load(Ordering::Relaxed) as f64 / 1_000_000.0,
     })
 }
 
@@ -117,23 +118,19 @@ pub enum NoteObservation {
 /// Check a set of exact notes without deciding whether their orders may trade.
 #[async_trait(?Send)]
 pub trait MakerTracker {
-    /// Observe `notes`. A note the tracker could not read this round is left
-    /// out of the result.
+    /// Observe `notes` exactly, by ID. A note the tracker could not read this
+    /// round is left out of the result; a node that does not answer fails
+    /// the call.
     async fn observe(&mut self, notes: &[Note]) -> ChainResult<HashMap<NoteId, NoteObservation>>;
 
-    /// An exact lookup of each of `notes` and its nullifier on the node, all
-    /// in one call. A note the node's answer could not be read for is left
-    /// out of the result; a node that does not answer fails the call.
-    async fn lookup(&mut self, notes: &[Note]) -> ChainResult<HashMap<NoteId, NoteObservation>>;
-
-    /// The block the last `observe` synced to, and when it started reading
-    /// the chain.
+    /// The block the last successful `observe` read, and when it started
+    /// reading the chain.
     fn last_sync(&self) -> Option<SyncRead> {
         None
     }
 }
 
-/// A tracker's chain read: the block it synced to, and when it started
+/// A tracker's chain read: the block it read, and when it started
 /// reading, by the wall clock (for `/metrics`) and by a monotonic clock (for
 /// freshness, which a wall-clock step must not fake).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,7 +140,7 @@ pub struct SyncRead {
     pub read_at: std::time::Instant,
 }
 
-/// The watcher's latest synced block and when it was read from the chain,
+/// The watcher's latest block read and when it was read from the chain,
 /// shared with intake: an order goes live at accept only while this is fresh
 /// (ADR 0008, D7).
 #[derive(Clone, Default)]
@@ -172,6 +169,15 @@ pub struct UnconfirmedCap {
     pub blocks: u32,
 }
 
+/// The first round that could not read a note.
+#[derive(Clone, Copy, Debug)]
+struct FirstFailure {
+    /// Monotonic, so a wall-clock change can't end the window early.
+    at: std::time::Instant,
+    /// The tip that round read.
+    block: BlockNumber,
+}
+
 impl Default for UnconfirmedCap {
     fn default() -> Self {
         Self {
@@ -183,7 +189,7 @@ impl Default for UnconfirmedCap {
 
 impl UnconfirmedCap {
     /// Whether the time and block parts of the cap have passed for
-    /// `submission`, with the watcher synced to `synced`.
+    /// `submission`, with the watcher's last block read at `synced`.
     fn due(&self, submission: &maker_db::PendingSubmission, synced: Option<BlockNumber>) -> bool {
         let (Some(accept_block), Some(synced)) = (submission.accept_block, synced) else {
             return false;
@@ -192,6 +198,30 @@ impl UnconfirmedCap {
             && u64::from(synced.as_u32())
                 >= u64::from(accept_block.as_u32()) + u64::from(self.blocks)
     }
+
+    /// Whether a note has failed to read for the cap's whole window: its time
+    /// and its blocks, counted from the first round that could not read it.
+    fn due_unread(&self, first: FirstFailure, synced: Option<BlockNumber>) -> bool {
+        let Some(synced) = synced else {
+            return false;
+        };
+        first.at.elapsed().as_secs_f64() >= self.secs as f64
+            && u64::from(synced.as_u32())
+                >= u64::from(first.block.as_u32()) + u64::from(self.blocks)
+    }
+}
+
+/// The calls one round makes: the notes in batches of `limit`, and each note
+/// that did not decode last round alone, so it can't send the other notes of
+/// a batch one by one again.
+fn lookup_plan(ids: Vec<NoteId>, unreadable: &HashSet<NoteId>, limit: usize) -> Vec<Vec<NoteId>> {
+    let (alone, batched): (Vec<NoteId>, Vec<NoteId>) =
+        ids.into_iter().partition(|id| unreadable.contains(id));
+    batched
+        .chunks(limit.max(1))
+        .map(<[NoteId]>::to_vec)
+        .chain(alone.into_iter().map(|id| vec![id]))
+        .collect()
 }
 
 /// Whether the node answered a lookup with something that did not decode.
@@ -207,122 +237,35 @@ fn is_decode_error(error: &RpcError) -> bool {
     )
 }
 
-/// Only exact notes supplied by PostgreSQL may enter the maker client store.
-struct MakerNoteScreen(HashSet<NoteId>);
-
-#[async_trait(?Send)]
-impl OnNoteReceived for MakerNoteScreen {
-    async fn on_note_received(
-        &self,
-        committed: CommittedNote,
-        _public: Option<InputNoteRecord>,
-    ) -> Result<NoteUpdateAction, ClientError> {
-        Ok(if self.0.contains(committed.note_id()) {
-            NoteUpdateAction::Commit(committed)
-        } else {
-            NoteUpdateAction::Discard
-        })
-    }
-}
-
-/// The SDK's client store is dedicated to maker notes, separate from ingest.
-/// An exact-ID RPC fallback handles the exceptional case in which an expected
-/// record with the same details commitment resolved to another note's metadata.
-pub struct SdkTracker {
-    client: Client<FilesystemKeyStore>,
+/// Asks the node directly, every round, about exactly the notes it is given:
+/// no client store, so a round costs the same after any uptime (#139).
+///
+/// A round reads the chain tip first, then looks the notes up by ID, then
+/// checks the spends of the notes it found. This assumes one node, which
+/// only moves forward: every answer is then at least as new as the block
+/// published for intake. Behind a load balancer a replica can lag the tip
+/// read first. A lagging lookup only delays an activation, a lagging spend
+/// check leaves a spent order to the spend watch, and the cap's block margin
+/// (20 by default) keeps a lagging replica from capping a note that landed.
+///
+/// A note whose answer does not decode fails its whole batch, which is then
+/// asked note by note. Such a note is remembered and asked alone from the
+/// next round on, so it costs one extra call a round instead of one call for
+/// every note in its batch. It is forgotten once it reads or is no longer
+/// asked about.
+pub struct DirectTracker {
     rpc: Arc<dyn NodeRpcClient>,
-    // Recheck exact identity and historic spends when a note enters the watch
-    // set, including after restart or a period excluded from scoped sync.
-    tracked: HashSet<NoteId>,
     last_sync: Option<SyncRead>,
+    unreadable: HashSet<NoteId>,
 }
 
-/// How a new note is imported. Found by our ID, it is our note (the ID
-/// commits to the metadata), so it is imported committed, with our own
-/// metadata; otherwise it is expected, and the forward sync from `cursor`
-/// covers a commitment racing the lookup.
-fn import_file(note: &Note, found: Option<&FetchedNote>, cursor: BlockNumber) -> NoteFile {
-    match found {
-        Some(found) => NoteFile::Committed {
-            note: note.clone(),
-            proof: found.inclusion_proof().clone(),
-        },
-        None => NoteFile::ExpectedNote {
-            details: note.clone().into(),
-            sync_hint: NoteSyncHint::new(cursor.child(), note.metadata().tag()),
-        },
-    }
-}
-
-impl SdkTracker {
-    pub fn new(client: Client<FilesystemKeyStore>, rpc: Arc<dyn NodeRpcClient>) -> Self {
+impl DirectTracker {
+    pub fn new(rpc: Arc<dyn NodeRpcClient>) -> Self {
         Self {
-            client,
             rpc,
-            tracked: HashSet::new(),
             last_sync: None,
+            unreadable: HashSet::new(),
         }
-    }
-
-    /// Build sync input from the authoritative set, never all SQLite records.
-    /// This also excludes unrelated records left by earlier watcher versions.
-    async fn maker_sync_input(&self, notes: &[Note]) -> ChainResult<StateSyncInput> {
-        let allowed: HashSet<_> = notes.iter().map(Note::id).collect();
-        let input_notes: Vec<_> = self
-            .client
-            .get_input_notes(NoteFilter::DetailsCommitments(
-                notes.iter().map(Note::details_commitment).collect(),
-            ))
-            .await?
-            .into_iter()
-            .filter(|record| {
-                !record.is_consumed() && record.id().is_none_or(|id| allowed.contains(&id))
-            })
-            .collect();
-        let pending: BTreeSet<_> = input_notes
-            .iter()
-            .filter(|record| !record.is_committed())
-            .map(|record| record.details_commitment())
-            .collect();
-        Ok(StateSyncInput {
-            accounts: Vec::new(),
-            note_tags: notes
-                .iter()
-                .filter(|note| pending.contains(&note.details_commitment()))
-                .map(|note| note.metadata().tag())
-                .collect(),
-            input_notes,
-            output_notes: Vec::new(),
-            uncommitted_transactions: Vec::new(),
-        })
-    }
-
-    async fn sync_maker_notes(&mut self, notes: &[Note]) -> ChainResult<()> {
-        let input = self.maker_sync_input(notes).await?;
-        let allowed = notes.iter().map(Note::id).collect();
-        let sync = StateSync::new(
-            self.rpc.clone(),
-            Arc::new(MakerNoteScreen(allowed)),
-            None,
-            self.client.get_validator_config().await?,
-        );
-        let (started_ms, started_at) = (now_millis(), std::time::Instant::now());
-        let mut update = sync
-            .fetch_state(self.client.get_sync_height().await?, input)
-            .await?;
-        sync.derive_state_updates(&mut update).await?;
-        sync.fetch_nullifiers(&mut update).await?;
-        self.client.apply_chain_updates(&sync, update).await?;
-        // The cap's blocks, intake's freshness and `/metrics` read this. A
-        // failed height read leaves the last value and never fails the round.
-        if let Ok(synced) = self.client.get_sync_height().await {
-            self.last_sync = Some(SyncRead {
-                block: synced,
-                read_unix_ms: started_ms,
-                read_at: started_at,
-            });
-        }
-        Ok(())
     }
 
     /// Look `ids` up on the node in one call. One note the node answers with
@@ -354,123 +297,75 @@ impl SdkTracker {
                 found
             }
         };
-        let found = found.into_iter().map(|note| (note.id(), note)).collect();
-        Ok((found, unreadable))
-    }
-
-    /// Import `imports` in one call. One note's import can fail the whole
-    /// call, so then each is imported alone; returns the ones that still
-    /// fail, to skip this round.
-    async fn import_batch(&mut self, imports: Vec<(NoteId, NoteFile)>) -> HashSet<NoteId> {
-        let mut failed = HashSet::new();
-        if imports.is_empty() {
-            return failed;
-        }
-        let files: Vec<_> = imports.iter().map(|(_, file)| file.clone()).collect();
-        if let Err(error) = self.client.import_notes(&files).await {
-            tracing::warn!(error = %crate::ingest::client_error_detail(&error), notes = imports.len(), "maker note import failed; importing notes one by one");
-            for (id, file) in imports {
-                if let Err(error) = self.client.import_notes(&[file]).await {
-                    tracing::warn!(note_id = %id, error = %crate::ingest::client_error_detail(&error), "maker note import failed; skipped this round");
-                    failed.insert(id);
-                }
-            }
-        }
-        failed
-    }
-
-    /// A note's state from its stored record. The SDK stores only one
-    /// expected record per details commitment, so two submitted notes that
-    /// share one (`shared`), or a record of another note, take an exact
-    /// lookup instead of trusting the record.
-    async fn record_state(
-        &self,
-        note: &Note,
-        record: Option<&InputNoteRecord>,
-        shared: bool,
-    ) -> ChainResult<NoteObservation> {
-        match record {
-            _ if shared => self.exact_lookup(note).await,
-            None => Err(ChainError::MissingSyncedNote(note.id())),
-            Some(record)
-                if record.id() == Some(note.id()) && record.metadata() == Some(note.metadata()) =>
-            {
-                Ok(if record.is_consumed() {
-                    NoteObservation::Consumed
-                } else if record.is_committed() {
-                    NoteObservation::Committed
-                } else {
-                    NoteObservation::Pending
-                })
-            }
-            Some(record) if record.id().is_some() => self.exact_lookup(note).await,
-            Some(_) => Ok(NoteObservation::Pending),
-        }
-    }
-
-    async fn exact_lookup(&self, note: &Note) -> ChainResult<NoteObservation> {
-        let Some(found) = self
-            .rpc
-            .get_notes_by_id(&[note.id()])
-            .await?
-            .into_iter()
-            .next()
-        else {
-            return Ok(NoteObservation::Pending);
-        };
         // A note ID commits to the metadata, so the note under our ID is
         // ours, however the node renders its metadata (a withheld
         // attachment, for one).
-        if found.id() != note.id() {
-            return Ok(NoteObservation::Pending);
-        }
-        let spent = self
-            .rpc
-            .get_nullifier_commit_heights(BTreeSet::from([note.nullifier()]), BlockNumber::GENESIS)
-            .await?;
-        Ok(
-            if spent.get(&note.nullifier()).copied().flatten().is_some() {
-                NoteObservation::Consumed
-            } else {
-                NoteObservation::Committed
-            },
-        )
+        let found = found
+            .into_iter()
+            .filter(|note| ids.contains(&note.id()))
+            .map(|note| (note.id(), note))
+            .collect();
+        Ok((found, unreadable))
     }
 }
 
 #[async_trait(?Send)]
-impl MakerTracker for SdkTracker {
+impl MakerTracker for DirectTracker {
     fn last_sync(&self) -> Option<SyncRead> {
         self.last_sync
     }
 
-    async fn lookup(&mut self, notes: &[Note]) -> ChainResult<HashMap<NoteId, NoteObservation>> {
+    async fn observe(&mut self, notes: &[Note]) -> ChainResult<HashMap<NoteId, NoteObservation>> {
+        // Capture before lookup: the block published for intake is never
+        // newer than the note answers.
+        let (started_ms, started_at) = (now_millis(), std::time::Instant::now());
+        let (tip, _) = self.rpc.get_block_header_by_number(None, false).await?;
+        let read = SyncRead {
+            block: tip.block_num(),
+            read_unix_ms: started_ms,
+            read_at: started_at,
+        };
         if notes.is_empty() {
+            self.last_sync = Some(read);
+            self.unreadable.clear();
             return Ok(HashMap::new());
         }
+
         let limit = self.rpc.get_rpc_limits().await?.note_ids_limit.max(1) as usize;
+        let ids: Vec<NoteId> = notes
+            .iter()
+            .map(Note::id)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         let (mut found, mut unreadable) = (HashMap::new(), HashSet::new());
-        for batch in notes.chunks(limit) {
-            let ids: Vec<_> = batch.iter().map(Note::id).collect();
-            let (batch_found, batch_unreadable) = self.lookup_batch(&ids).await?;
+        for batch in lookup_plan(ids, &self.unreadable, limit) {
+            let (batch_found, batch_unreadable) = self.lookup_batch(&batch).await?;
             found.extend(batch_found);
             unreadable.extend(batch_unreadable);
         }
-        // A note ID commits to the metadata, so the note under our ID is
-        // ours, however the node renders its metadata (a withheld
-        // attachment, for one).
+
+        // Spends only for the notes found this round, read from the first
+        // block one of them landed in: a note can't be spent before it lands.
+        // Found notes are decided this round, so this is usually a handful.
         let nullifiers: BTreeSet<_> = notes
             .iter()
             .filter(|note| found.contains_key(&note.id()))
             .map(Note::nullifier)
             .collect();
-        let spent = if nullifiers.is_empty() {
-            BTreeMap::new()
-        } else {
-            self.rpc
-                .get_nullifier_commit_heights(nullifiers, BlockNumber::GENESIS)
-                .await?
+        let spent = match found
+            .values()
+            .map(|note| note.inclusion_proof().location().block_num())
+            .min()
+        {
+            Some(from) if !nullifiers.is_empty() => {
+                self.rpc
+                    .get_nullifier_commit_heights(nullifiers, from)
+                    .await?
+            }
+            _ => BTreeMap::new(),
         };
+
         let mut observed = HashMap::with_capacity(notes.len());
         for note in notes {
             if unreadable.contains(&note.id()) {
@@ -483,99 +378,12 @@ impl MakerTracker for SdkTracker {
             } else {
                 NoteObservation::Committed
             };
-            if state != NoteObservation::Pending {
-                // Its record is still an expected note: import it again next
-                // round, so the store holds it committed and sees it spent.
-                self.tracked.remove(&note.id());
-            }
             observed.insert(note.id(), state);
         }
-        Ok(observed)
-    }
-
-    async fn observe(&mut self, notes: &[Note]) -> ChainResult<HashMap<NoteId, NoteObservation>> {
-        self.client.ensure_genesis_in_place().await?;
-        self.client.ensure_rpc_limits_in_place().await?;
-        // Capture before lookup: a note committed during import must still be
-        // covered by the following forward sync.
-        let cursor = self.client.get_sync_height().await?;
-        let commitments: Vec<_> = notes.iter().map(Note::details_commitment).collect();
-        let mut count_by_commitment = BTreeMap::new();
-        for commitment in &commitments {
-            *count_by_commitment.entry(*commitment).or_insert(0_usize) += 1;
-        }
-        // Each stored record's ID by details commitment (none while expected).
-        let known: BTreeMap<_, _> = self
-            .client
-            .get_input_notes(NoteFilter::DetailsCommitments(commitments.clone()))
-            .await?
-            .iter()
-            .map(|record| (record.details_commitment(), record.id()))
-            .collect();
-        let mut queued = BTreeSet::new();
-        let new_notes: Vec<_> = notes
-            .iter()
-            .filter(|note| {
-                let commitment = note.details_commitment();
-                // A record of another note with the same details can't be
-                // replaced: the exact lookup below decides this one.
-                let held_by_other =
-                    matches!(known.get(&commitment), Some(Some(id)) if *id != note.id());
-                (!known.contains_key(&commitment) || !self.tracked.contains(&note.id()))
-                    && !held_by_other
-                    && queued.insert(commitment)
-            })
-            .collect();
-        // Decided per note: one note's failure never fails the round.
-        let mut unreadable = HashSet::new();
-        if !new_notes.is_empty() {
-            let limit = self.rpc.get_rpc_limits().await?.note_ids_limit.max(1) as usize;
-            for batch in new_notes.chunks(limit) {
-                let ids: Vec<_> = batch.iter().map(|note| note.id()).collect();
-                let (found, failed) = self.lookup_batch(&ids).await?;
-                unreadable.extend(failed);
-                let imports = batch
-                    .iter()
-                    .filter(|note| !unreadable.contains(&note.id()))
-                    .map(|note| (note.id(), import_file(note, found.get(&note.id()), cursor)))
-                    .collect();
-                unreadable.extend(self.import_batch(imports).await);
-            }
-        }
-        let synced: Vec<Note> = notes
-            .iter()
-            .filter(|note| !unreadable.contains(&note.id()))
-            .cloned()
-            .collect();
-        self.sync_maker_notes(&synced).await?;
-        let records: BTreeMap<_, _> = self
-            .client
-            .get_input_notes(NoteFilter::DetailsCommitments(commitments))
-            .await?
-            .into_iter()
-            .map(|record| (record.details_commitment(), record))
-            .collect();
-        let mut observed = HashMap::with_capacity(notes.len());
-        for note in &synced {
-            let commitment = note.details_commitment();
-            let shared = count_by_commitment[&commitment] > 1;
-            match self
-                .record_state(note, records.get(&commitment), shared)
-                .await
-            {
-                Ok(state) => {
-                    observed.insert(note.id(), state);
-                }
-                Err(error) => {
-                    tracing::warn!(note_id = %note.id(), error = %error.detail(), "maker note not observed this round");
-                }
-            }
-        }
-        self.tracked = notes
-            .iter()
-            .map(Note::id)
-            .filter(|id| !unreadable.contains(id))
-            .collect();
+        self.last_sync = Some(read);
+        // Only this round's: a note that read, or is no longer asked about,
+        // goes back to the batches.
+        self.unreadable = unreadable;
         Ok(observed)
     }
 }
@@ -606,6 +414,10 @@ pub struct Watcher<T> {
     cap: UnconfirmedCap,
     /// Pending notes the last round could not read; `/metrics` shows it.
     unobserved: usize,
+    /// The first failure of each note that has not read since. A note that
+    /// reads, or is no longer pending, is dropped; the map is rebuilt every
+    /// successful round.
+    unread_since: HashMap<NoteId, FirstFailure>,
 }
 
 impl<T: MakerTracker> Watcher<T> {
@@ -617,6 +429,7 @@ impl<T: MakerTracker> Watcher<T> {
             height: SyncedHeight::default(),
             cap: UnconfirmedCap::default(),
             unobserved: 0,
+            unread_since: HashMap::new(),
         }
     }
 
@@ -625,19 +438,19 @@ impl<T: MakerTracker> Watcher<T> {
         self
     }
 
-    /// Where this watcher publishes its latest synced block, for intake.
+    /// Where this watcher publishes its latest block read, for intake.
     pub fn synced_height(&self) -> SyncedHeight {
         self.height.clone()
     }
 
-    /// Reconcile pending submissions and previously live maker orders against
-    /// the SDK, then commit every resulting order and event change together.
+    /// Decide pending submissions from the node's answers, then commit every
+    /// resulting order and event change together.
     ///
     /// An order that went live at accept (ADR 0008) whose note is still not
-    /// found once the cap's time and blocks have passed gets one exact lookup.
-    /// Its answer counts as this round's observation; if the note is still
-    /// not on chain, the order is cancelled.
+    /// found once the cap's time and blocks have passed is cancelled. The
+    /// round's answer is an exact lookup by ID, so it decides the cap too.
     pub async fn round(&mut self) -> Result<(), WatchError> {
+        let started = std::time::Instant::now();
         // Oldest first: activations take their FIFO slots in this order.
         let pending = self.pool.read(maker_db::pending_submissions_tx).await?;
         // Spends of orders with a row are the spend watch's
@@ -661,58 +474,67 @@ impl<T: MakerTracker> Watcher<T> {
             tracing::warn!(unobserved, "maker notes without an observation this round");
         }
         let read = self.tracker.last_sync();
-        // Publish the block now: the cap's lookups and the write below must
-        // not age it for intake.
+        // Publish the block now: the write below must not age it for intake.
         if let Some(read) = read {
             self.height.publish(read);
         }
         let synced = read.map(|read| read.block);
 
-        // An unread or still pending note gets no decision, unless the cap is
-        // due: an exact lookup decides then, so it can't stay live forever.
-        // A root a settlement holds is decided by that settlement.
-        let due: Vec<Note> = pending
-            .iter()
-            .filter(|submission| {
-                matches!(
-                    observations.get(&submission.note.id()),
-                    None | Some(NoteObservation::Pending)
-                ) && !submission.root_settling
-                    && self.cap.due(submission, synced)
-            })
-            .map(|submission| submission.note.clone())
-            .collect();
-        // Every due note in one call. If the node does not answer, the cap
-        // waits for the next round and cancels nothing.
-        let looked_up = match self.tracker.lookup(&due).await {
-            Ok(looked_up) => looked_up,
-            Err(error) => {
-                tracing::warn!(notes = due.len(), error = %error.detail(), "cap lookup failed; next round");
-                HashMap::new()
+        // A note keeps the time and block of the first round that could not
+        // read it, for as long as no round reads it.
+        let now = std::time::Instant::now();
+        let mut unread_since = HashMap::new();
+        if let Some(synced) = synced {
+            for submission in pending
+                .iter()
+                .filter(|s| !observations.contains_key(&s.note.id()))
+            {
+                let id = submission.note.id();
+                let first = self.unread_since.get(&id).copied().unwrap_or(FirstFailure {
+                    at: now,
+                    block: synced,
+                });
+                unread_since.insert(id, first);
             }
-        };
-        let due: HashSet<NoteId> = due.iter().map(Note::id).collect();
+        }
+        self.unread_since = unread_since;
+        // Other notes read this round, so the node answers in a form we can
+        // read: a note that still fails is that note's own record, not a
+        // node upgrade (which fails every note).
+        let others_read = !observations.is_empty();
 
         let mut activations = Vec::new();
         let mut rejections = Vec::new();
         let mut capped = Vec::new();
+        let mut unreadable = Vec::new();
         for submission in pending {
-            let id = submission.note.id();
-            let observation = if due.contains(&id) {
-                match looked_up.get(&id) {
-                    Some(NoteObservation::Pending) => {
-                        capped.push(submission);
-                        continue;
-                    }
-                    Some(found) => *found,
-                    // Unreadable, or the lookup failed: next round.
-                    None => continue,
+            let Some(&observation) = observations.get(&submission.note.id()) else {
+                // Unread for the cap's whole window, while other notes read:
+                // closed as the cap closes a missing note. Until then it gets
+                // no decision.
+                let first = self.unread_since.get(&submission.note.id()).copied();
+                if others_read
+                    && !submission.root_settling
+                    && first.is_some_and(|first| self.cap.due_unread(first, synced))
+                {
+                    tracing::warn!(
+                        maker_id = submission.maker_id,
+                        note_id = %submission.note.id(),
+                        "maker note unreadable for the cap's window; closing its lineage"
+                    );
+                    unreadable.push(submission);
                 }
-            } else if let Some(observed) = observations.get(&id) {
-                *observed
-            } else {
                 continue;
             };
+            // Still not on chain once the cap is due: cancelled. A root a
+            // settlement holds is decided by that settlement.
+            if observation == NoteObservation::Pending
+                && !submission.root_settling
+                && self.cap.due(&submission, synced)
+            {
+                capped.push(submission);
+                continue;
+            }
             match observation {
                 NoteObservation::Committed => activations.push(submission),
                 // Spent before it was confirmed.
@@ -720,41 +542,51 @@ impl<T: MakerTracker> Watcher<T> {
                 NoteObservation::Pending => {}
             }
         }
-        if !activations.is_empty() || !rejections.is_empty() || !capped.is_empty() {
-            let writes = (activations.clone(), rejections.clone(), capped.clone());
-            let done = self
+        if !activations.is_empty()
+            || !rejections.is_empty()
+            || !capped.is_empty()
+            || !unreadable.is_empty()
+        {
+            let writes = (
+                activations.clone(),
+                rejections.clone(),
+                capped.clone(),
+                unreadable.clone(),
+            );
+            let (done, unreadable_cancels) = self
                 .pool
                 .write_book_with(&self.book_tx, move |conn| {
-                    let (activations, rejections, capped) = writes;
-                    maker_db::prelock_watcher_tx(conn, &activations, &rejections, &capped)?;
+                    let (activations, rejections, capped, unreadable) = writes;
+                    let closing: Vec<_> = capped.iter().chain(&unreadable).cloned().collect();
+                    maker_db::prelock_watcher_tx(conn, &activations, &rejections, &closing)?;
                     let rejected = maker_db::reject_tx(conn, &rejections)?;
                     let (stopped, cap_cancels) = maker_db::close_unconfirmed_tx(
                         conn,
                         &capped,
                         maker_db::Close::NoteNotReceived,
                     )?;
+                    let (unreadable_stopped, unreadable_cancels) = maker_db::close_unconfirmed_tx(
+                        conn,
+                        &unreadable,
+                        maker_db::Close::NoteNotReceived,
+                    )?;
                     let mut activated = maker_db::activate_tx(conn, &activations, now_unix())?;
                     let mut update = std::mem::take(&mut activated.update);
                     update.removed.extend(rejected);
                     update.removed.extend(stopped);
+                    update.removed.extend(unreadable_stopped);
                     let done = maker_db::WatcherWrites {
                         activated,
                         cap_cancels,
                     };
-                    Ok((update, done))
+                    Ok((update, (done, unreadable_cancels)))
                 })
                 .await?;
             for submission in activations
                 .iter()
                 .filter(|s| done.activated.unconfirmed.contains(&s.lineage_id))
             {
-                // A due note was decided by the cap's lookup.
-                let via = if due.contains(&submission.note.id()) {
-                    "lookup"
-                } else {
-                    "watcher"
-                };
-                super::metrics::count_activation(submission.maker_id, via);
+                super::metrics::count_activation(submission.maker_id, "watcher");
             }
             for maker_id in done.activated.returned_makers {
                 super::metrics::count(super::metrics::WAITING_RETURNED, maker_id);
@@ -762,20 +594,28 @@ impl<T: MakerTracker> Watcher<T> {
             for maker_id in &done.cap_cancels {
                 super::metrics::count(super::metrics::CAP_CANCELS, *maker_id);
             }
+            for maker_id in &unreadable_cancels {
+                super::metrics::count(super::metrics::UNREADABLE_CANCELS, *maker_id);
+            }
             tracing::info!(
                 activated = activations.len(),
                 rejected = rejections.len(),
                 capped = done.cap_cancels.len(),
+                unreadable = unreadable.len(),
                 "maker notes verified"
             );
         }
-        self.publish_gauges().await;
+        self.publish_gauges(started.elapsed()).await;
         Ok(())
     }
 
     /// Publish what this successful round saw for `/metrics`. A failed count
     /// leaves the previous values; it never fails the round.
-    async fn publish_gauges(&self) {
+    async fn publish_gauges(&self, round: Duration) {
+        ROUND_MICROS.store(
+            u64::try_from(round.as_micros()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
         if let Some(read) = self.tracker.last_sync() {
             SYNCED_BLOCK.store(u64::from(read.block.as_u32()), Ordering::Relaxed);
             READ_UNIX_MS.store(read.read_unix_ms, Ordering::Relaxed);
@@ -833,9 +673,7 @@ mod tests {
     use crate::db::postgres_test::TestDb;
     use crate::gateway::proto;
     use crate::maker::{CommandHeader, CutoffScope, MakerCommand, MakerId};
-    use miden_client::builder::ClientBuilder;
     use miden_client::testing::mock::MockRpcApi;
-    use miden_client_sqlite_store::ClientBuilderSqliteExt;
     use miden_protocol::asset::{AssetAmount, FungibleAsset};
     use miden_protocol::crypto::utils::Serializable;
     use miden_protocol::note::{Note, NoteType, Nullifier};
@@ -880,6 +718,36 @@ mod tests {
         }
     }
 
+    /// A note that did not decode last round is asked alone; the rest keep
+    /// their batches.
+    #[test]
+    fn a_note_that_did_not_decode_is_asked_alone() {
+        let ids: Vec<NoteId> = (1..=250)
+            .map(|serial| note(serial, NoteType::Private).id())
+            .collect();
+        let sizes = |plan: Vec<Vec<NoteId>>| plan.iter().map(Vec::len).collect::<Vec<_>>();
+        assert_eq!(
+            sizes(lookup_plan(ids.clone(), &HashSet::new(), 100)),
+            [100, 100, 50]
+        );
+
+        let bad = ids[7];
+        let plan = lookup_plan(ids.clone(), &HashSet::from([bad]), 100);
+        assert_eq!(plan.last(), Some(&vec![bad]));
+        assert_eq!(sizes(plan.clone()), [100, 100, 49, 1]);
+        assert_eq!(plan.concat().len(), 250, "every note is still asked once");
+        // A note that is no longer asked about costs nothing.
+        assert_eq!(
+            sizes(lookup_plan(
+                ids[..5].to_vec(),
+                &HashSet::from([ids[200]]),
+                100
+            )),
+            [5]
+        );
+        assert!(lookup_plan(Vec::new(), &HashSet::from([bad]), 100).is_empty());
+    }
+
     /// The oldest-pending gauge keeps ageing between rounds: it is stored as
     /// a time, and the age is taken when it is read.
     #[test]
@@ -902,17 +770,11 @@ mod tests {
         notes: HashMap<NoteId, u32>,
         spent: HashMap<Nullifier, u32>,
         down: bool,
-        /// Notes the tracker cannot read: no observation, no lookup answer.
+        /// Notes the tracker cannot read: no observation.
         unreadable: HashSet<NoteId>,
-        /// Notes a lagging round misses although they landed; the exact
-        /// lookup still finds them.
-        hidden: HashSet<NoteId>,
         synced: Option<SyncRead>,
-        lookups: usize,
-        /// The exact lookup fails, as on an RPC error.
-        lookup_fails: bool,
-        /// Notes whose exact lookup always fails.
-        failing_lookups: HashSet<NoteId>,
+        /// Calls to `observe`: one per round.
+        observes: usize,
     }
 
     #[derive(Default, Clone)]
@@ -959,17 +821,11 @@ mod tests {
         ) -> ChainResult<HashMap<NoteId, NoteObservation>> {
             let mut state = self.state();
             up(&state)?;
+            state.observes += 1;
             let observations = notes
                 .iter()
                 .filter(|note| !state.unreadable.contains(&note.id()))
-                .map(|note| {
-                    let observation = if state.hidden.contains(&note.id()) {
-                        NoteObservation::Pending
-                    } else {
-                        observed(&state, note)
-                    };
-                    (note.id(), observation)
-                })
+                .map(|note| (note.id(), observed(&state, note)))
                 .collect();
             state.synced = Some(SyncRead {
                 block: BlockNumber::from(state.tip),
@@ -977,26 +833,6 @@ mod tests {
                 read_at: std::time::Instant::now(),
             });
             Ok(observations)
-        }
-
-        async fn lookup(
-            &mut self,
-            notes: &[Note],
-        ) -> ChainResult<HashMap<NoteId, NoteObservation>> {
-            let mut state = self.state();
-            up(&state)?;
-            if notes.is_empty() {
-                return Ok(HashMap::new());
-            }
-            state.lookups += 1;
-            if state.lookup_fails {
-                return Err(ChainError::Test("lookup failed"));
-            }
-            Ok(notes
-                .iter()
-                .filter(|note| !state.failing_lookups.contains(&note.id()))
-                .map(|note| (note.id(), observed(&state, note)))
-                .collect())
         }
 
         fn last_sync(&self) -> Option<SyncRead> {
@@ -1035,23 +871,22 @@ mod tests {
             .into()
     }
 
+    /// The latest block on the mock node.
+    fn tip(rpc: &MockRpcApi) -> BlockNumber {
+        rpc.mock_chain.read().latest_block_header().block_num()
+    }
+
+    /// A note already on chain when it is submitted is found on the first
+    /// round, and again after a restart: nothing is kept between rounds.
     #[tokio::test]
-    async fn sdk_tracker_recovers_note_committed_before_submission() {
+    async fn direct_tracker_finds_a_note_committed_before_submission() {
         let committed = note(700, NoteType::Private);
         let mut builder = MockChain::builder();
         builder.add_output_note(miden_protocol::transaction::RawOutputNote::Full(
             committed.clone(),
         ));
         let rpc = Arc::new(MockRpcApi::new(builder.build().unwrap()));
-        let store_dir = tempfile::tempdir().unwrap();
-        let store_path = store_dir.path().join("maker.sqlite3");
-        let client = ClientBuilder::new()
-            .rpc(rpc.clone())
-            .sqlite_store(store_path.clone())
-            .build()
-            .await
-            .unwrap();
-        let mut tracker = SdkTracker::new(client, rpc.clone());
+        let mut tracker = DirectTracker::new(rpc.clone());
         assert_eq!(tracker.last_sync(), None);
 
         let first = tracker
@@ -1059,28 +894,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(first[&committed.id()], NoteObservation::Committed);
-        // The sync it made is what `/metrics` reports.
+        // The block it read is what intake and `/metrics` get.
         let read = tracker.last_sync().unwrap();
-        assert_eq!(read.block, tracker.client.get_sync_height().await.unwrap());
+        assert_eq!(read.block, tip(&rpc));
         assert!(read.read_unix_ms > 0);
 
-        drop(tracker);
-        let reopened = ClientBuilder::new()
-            .rpc(rpc.clone())
-            .sqlite_store(store_path)
-            .build()
-            .await
-            .unwrap();
-        let mut tracker = SdkTracker::new(reopened, rpc);
-        let after_restart = tracker
+        let mut restarted = DirectTracker::new(rpc);
+        let after_restart = restarted
             .observe(std::slice::from_ref(&committed))
             .await
             .unwrap();
         assert_eq!(after_restart[&committed.id()], NoteObservation::Committed);
     }
 
+    /// A note is pending until it lands, committed once it does, and
+    /// consumed once spent; a note on chain that was not asked about (same
+    /// tag, same creator) is never reported.
     #[tokio::test]
-    async fn sdk_tracker_filters_same_tag_notes_and_legacy_store_records() {
+    async fn direct_tracker_sees_a_note_land_then_get_spent() {
         use miden_protocol::transaction::RawOutputNote;
         use miden_testing::Auth;
         let mut builder = MockChain::builder();
@@ -1105,142 +936,77 @@ mod tests {
             .await
             .unwrap();
         let rpc = Arc::new(MockRpcApi::new(chain));
-        let dir = tempfile::tempdir().unwrap();
-        let client = ClientBuilder::new()
-            .rpc(rpc.clone())
-            .sqlite_store(dir.path().join("maker.sqlite3"))
-            .build()
-            .await
-            .unwrap();
-        let mut tracker = SdkTracker::new(client, rpc.clone());
-        assert_eq!(
-            tracker.observe(std::slice::from_ref(&spawn)).await.unwrap()[&spawn.id()],
-            NoteObservation::Committed
-        );
-        assert_eq!(
-            tracker
-                .observe(std::slice::from_ref(&wanted))
-                .await
-                .unwrap()[&wanted.id()],
-            NoteObservation::Pending
-        );
+        let mut tracker = DirectTracker::new(rpc.clone());
+        let watched = [spawn.clone(), wanted.clone()];
+        let before = tracker.observe(&watched).await.unwrap();
+        assert_eq!(before[&spawn.id()], NoteObservation::Committed);
+        assert_eq!(before[&wanted.id()], NoteObservation::Pending);
+
         rpc.mock_chain
             .write()
             .add_pending_executed_transaction(&executed)
             .unwrap();
         rpc.prove_block();
-        assert_eq!(
-            tracker
-                .observe(std::slice::from_ref(&wanted))
-                .await
-                .unwrap()[&wanted.id()],
-            NoteObservation::Committed
-        );
-        let stored = tracker
-            .client
-            .get_input_notes(NoteFilter::All)
-            .await
-            .unwrap();
-        assert_eq!(
-            stored.len(),
-            2,
-            "only the explicitly imported notes are stored"
-        );
-        assert!(
-            stored
-                .iter()
-                .all(|record| record.id() != Some(unrelated.id())),
-            "same-tag public notes must not enter the maker store"
-        );
-        assert!(stored.iter().any(|record| record.id() == Some(wanted.id())));
-        // The spawn was consumed while excluded and the cursor already passed
-        // its spend block. Re-entering the set must recover that historic spend.
-        assert_eq!(
-            tracker.observe(std::slice::from_ref(&spawn)).await.unwrap()[&spawn.id()],
-            NoteObservation::Consumed
-        );
-
-        // Simulate a record retained by the earlier watcher. It must not be
-        // loaded into subsequent nullifier sync, including an empty watch set.
-        let proof = rpc
-            .get_notes_by_id(&[unrelated.id()])
-            .await
-            .unwrap()
-            .remove(0)
-            .inclusion_proof()
-            .clone();
-        tracker
-            .client
-            .import_notes(&[NoteFile::Committed {
-                note: unrelated,
-                proof,
-            }])
-            .await
-            .unwrap();
-        let input = tracker
-            .maker_sync_input(std::slice::from_ref(&wanted))
-            .await
-            .unwrap();
-        assert_eq!(input.input_notes.len(), 1);
-        assert_eq!(input.input_notes[0].id(), Some(wanted.id()));
-        assert!(
-            input.note_tags.is_empty(),
-            "committed notes only need nullifier tracking"
-        );
-        let empty = tracker.maker_sync_input(&[]).await.unwrap();
-        assert!(empty.input_notes.is_empty());
-        assert!(empty.note_tags.is_empty());
-        tracker.observe(&[]).await.unwrap();
+        let after = tracker.observe(&watched).await.unwrap();
+        assert_eq!(after[&spawn.id()], NoteObservation::Consumed);
+        assert_eq!(after[&wanted.id()], NoteObservation::Committed);
+        assert_eq!(after.len(), 2, "only the notes asked about");
+        assert_eq!(tracker.last_sync().unwrap().block, tip(&rpc));
     }
 
+    /// Note lookups one `observe` makes; every note is still pending.
+    async fn lookups_in_round(
+        rpc: &MockRpcApi,
+        tracker: &mut DirectTracker,
+        notes: Vec<Note>,
+    ) -> usize {
+        let calls = rpc.get_notes_by_id_call_count();
+        let seen = tracker.observe(&notes).await.unwrap();
+        assert!(seen
+            .values()
+            .all(|state| *state == NoteObservation::Pending));
+        rpc.get_notes_by_id_call_count() - calls
+    }
+
+    /// A round costs one lookup per `note_ids_limit` pending notes, however
+    /// many notes were decided before: the tracker keeps nothing that grows.
     #[tokio::test]
-    async fn sdk_tracker_new_pending_notes_start_after_the_synced_cursor() {
-        use miden_client::store::InputNoteState;
+    async fn direct_tracker_round_cost_does_not_grow_with_decided_notes() {
         let rpc = Arc::new(MockRpcApi::new(MockChain::new()));
         rpc.prove_block();
-        let dir = tempfile::tempdir().unwrap();
-        let client = ClientBuilder::new()
-            .rpc(rpc.clone())
-            .sqlite_store(dir.path().join("maker.sqlite3"))
-            .build()
-            .await
-            .unwrap();
-        let mut tracker = SdkTracker::new(client, rpc.clone());
-        tracker.observe(&[]).await.unwrap();
-        let cursor = tracker.client.get_sync_height().await.unwrap();
-        assert!(cursor > BlockNumber::GENESIS);
-        let pending = note(703, NoteType::Private);
-        let calls = rpc.get_notes_by_id_call_count();
+        let limit = rpc.get_rpc_limits().await.unwrap().note_ids_limit as usize;
+        let mut tracker = DirectTracker::new(rpc.clone());
+        let pending: Vec<_> = (0..69)
+            .map(|serial| note(10_000 + serial, NoteType::Private))
+            .collect();
         assert_eq!(
-            tracker
-                .observe(std::slice::from_ref(&pending))
-                .await
-                .unwrap()[&pending.id()],
-            NoteObservation::Pending
+            lookups_in_round(&rpc, &mut tracker, pending.clone()).await,
+            1
         );
+        // Ten thousand notes decided in earlier rounds (one lookup per limit).
+        let decided: Vec<_> = (0..10_000)
+            .map(|serial| note(serial, NoteType::Private))
+            .collect();
         assert_eq!(
-            rpc.get_notes_by_id_call_count(),
-            calls + 1,
-            "new notes get one initial exact-ID lookup"
+            lookups_in_round(&rpc, &mut tracker, decided).await,
+            10_000_usize.div_ceil(limit)
         );
-        let records = tracker
-            .client
-            .get_input_notes(NoteFilter::All)
-            .await
-            .unwrap();
-        let InputNoteState::Expected(state) = records[0].state() else {
-            panic!("expected pending note")
-        };
-        assert_eq!(state.after_block_num, cursor.child());
-        tracker
-            .observe(std::slice::from_ref(&pending))
-            .await
-            .unwrap();
+        // The same pending set costs the same afterwards.
         assert_eq!(
-            rpc.get_notes_by_id_call_count(),
-            calls + 1,
-            "pending retries use forward sync"
+            lookups_in_round(&rpc, &mut tracker, pending.clone()).await,
+            1
         );
+        // More pending notes than one call holds take one call per limit.
+        let many: Vec<_> = (0..250)
+            .map(|serial| note(20_000 + serial, NoteType::Private))
+            .collect();
+        assert_eq!(
+            lookups_in_round(&rpc, &mut tracker, many).await,
+            250_usize.div_ceil(limit)
+        );
+        // Nothing pending: no lookup, only the block read.
+        assert_eq!(lookups_in_round(&rpc, &mut tracker, Vec::new()).await, 0);
+        assert_eq!(tracker.last_sync().unwrap().block, tip(&rpc));
     }
 
     struct Fixture {
@@ -1373,7 +1139,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires SOLVER_TEST_DATABASE_URL"]
-    async fn a_note_committed_later_is_found_by_its_tag() {
+    async fn a_note_committed_later_is_found() {
         let mut f = fixture().await;
         let order = note(1, NoteType::Private);
         f.chain.state().tip = 5;
@@ -1635,8 +1401,8 @@ mod tests {
         }
     }
 
-    /// The cap needs its time AND its blocks since accept, then a lookup that
-    /// still misses the note.
+    /// The cap needs its time AND its blocks since accept, and the round's
+    /// lookup still missing the note.
     #[tokio::test]
     #[ignore = "requires SOLVER_TEST_DATABASE_URL"]
     async fn the_cap_waits_for_time_and_blocks_then_cancels() {
@@ -1663,11 +1429,11 @@ mod tests {
         f.age(61).await;
         f.watcher.round().await.unwrap();
         assert_eq!(f.status(&order).await, "active");
-        assert_eq!(f.chain.state().lookups, 0);
-        // Both: one lookup, still missing, so the order is cancelled.
+        // Both, and still missing: the order is cancelled, with no extra call.
         f.chain.state().tip = 30;
+        let observes = f.chain.state().observes;
         f.watcher.round().await.unwrap();
-        assert_eq!(f.chain.state().lookups, 1);
+        assert_eq!(f.chain.state().observes, observes + 1);
         assert_eq!(f.status(&order).await, "stopped");
         let update = f.book.try_recv().unwrap();
         assert_eq!(update.removed, [order.id()]);
@@ -1684,15 +1450,14 @@ mod tests {
         );
         // Closed: neither pending nor watched any more.
         f.watcher.round().await.unwrap();
-        assert_eq!(f.chain.state().lookups, 1);
         assert_eq!(f.statuses().await.len(), 2);
     }
 
-    /// A due root that a settlement holds takes no cap lookup: the
-    /// settlement decides it. Once it is back, the cap looks it up.
+    /// A due root that a settlement holds is not capped: the settlement
+    /// decides it. Once it is back, the cap applies.
     #[tokio::test]
     #[ignore = "requires SOLVER_TEST_DATABASE_URL"]
-    async fn a_settling_root_takes_no_cap_lookup() {
+    async fn a_settling_root_is_not_capped() {
         let mut f = fixture().await;
         let order = note(1, NoteType::Private);
         f.accept(1, &order, 0).await;
@@ -1701,31 +1466,27 @@ mod tests {
         f.set_status(&order, "settling").await;
         f.watcher.round().await.unwrap();
         f.watcher.round().await.unwrap();
-        assert_eq!(f.chain.state().lookups, 0);
         assert_eq!(f.status(&order).await, "settling");
 
         f.set_status(&order, "active").await;
         f.watcher.round().await.unwrap();
-        assert_eq!(f.chain.state().lookups, 1);
         assert_eq!(f.status(&order).await, "stopped");
     }
 
-    /// A round that missed a landed note (a lagging node) does not cap it:
-    /// the exact lookup finds it and counts as the round's observation.
+    /// A note that landed is never capped, however late the round that
+    /// finds it: the round's lookup is exact.
     #[tokio::test]
     #[ignore = "requires SOLVER_TEST_DATABASE_URL"]
-    async fn the_cap_lookup_finds_a_note_the_round_missed() {
+    async fn the_cap_never_cancels_a_note_that_landed() {
         let mut f = fixture().await;
         let order = note(1, NoteType::Private);
         f.accept(1, &order, 0).await;
         f.set_status(&order, "waiting").await;
         f.chain.commit(&order, 5);
-        f.chain.state().hidden.insert(order.id());
         f.chain.state().tip = 100;
         f.age(3600).await;
         f.watcher.round().await.unwrap();
 
-        assert_eq!(f.chain.state().lookups, 1);
         assert_eq!(f.status(&order).await, "active");
         let update = f.book.try_recv().unwrap();
         assert_eq!(update.active[0].id(), order.id(), "back from waiting");
@@ -1748,9 +1509,8 @@ mod tests {
         f.watcher.round().await.unwrap();
 
         assert_eq!(f.status(&good).await, "active");
-        // Unread, and the cap not due yet: no decision, no lookup.
+        // Unread, and the cap not due yet: no decision.
         assert_eq!(f.status(&bad).await, "active");
-        assert_eq!(f.chain.state().lookups, 0);
     }
 
     /// A waiting order comes back once its note lands; an active one is
@@ -1798,185 +1558,182 @@ mod tests {
         );
     }
 
-    /// A spawn note committed by a maker wallet, and the wallet's executed
-    /// transaction that spends it, on a mock chain.
-    async fn spawned_note() -> (
-        Note,
-        miden_protocol::transaction::ExecutedTransaction,
-        Arc<MockRpcApi>,
-    ) {
+    /// Two notes with the same details but different metadata are told
+    /// apart by ID: one on chain, one not.
+    #[tokio::test]
+    async fn direct_tracker_tells_apart_notes_sharing_details() {
         use miden_protocol::transaction::RawOutputNote;
-        use miden_testing::Auth;
+        let landed = note(730, NoteType::Public);
+        let other = note(730, NoteType::Private);
+        assert_eq!(landed.details_commitment(), other.details_commitment());
+        assert_ne!(landed.id(), other.id());
         let mut builder = MockChain::builder();
-        let asset =
-            FungibleAsset::new(ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET.try_into().unwrap(), 100).unwrap();
-        let sender = builder
-            .add_existing_wallet_with_assets(Auth::IncrNonce, [asset.into()])
-            .unwrap();
-        let out = note_for_creator(720, NoteType::Public, sender.id());
-        let spawn = builder.add_spawn_note([&out]).unwrap();
-        let chain = builder.build().unwrap();
-        let spend = chain
-            .build_transaction(sender)
-            .authenticated_input_note(spawn.id())
-            .expected_output_note(RawOutputNote::Full(out))
-            .build()
-            .unwrap()
-            .execute()
-            .await
-            .unwrap();
-        let rpc = Arc::new(MockRpcApi::new(chain));
-        rpc.prove_block();
-        (spawn, spend, rpc)
-    }
-
-    async fn tracker(rpc: &Arc<MockRpcApi>, dir: &tempfile::TempDir) -> SdkTracker {
-        let client = ClientBuilder::new()
-            .rpc(rpc.clone())
-            .sqlite_store(dir.path().join("maker.sqlite3"))
-            .build()
-            .await
-            .unwrap();
-        SdkTracker::new(client, rpc.clone())
-    }
-
-    /// The cap's lookup finds a note an earlier round missed (a lagging
-    /// node). The next round imports it again, so the store holds it
-    /// committed and later sees it spent.
-    #[tokio::test]
-    async fn sdk_tracker_resolves_a_note_its_cap_lookup_found() {
-        let (spawn, spend, rpc) = spawned_note().await;
-        let dir = tempfile::tempdir().unwrap();
-        let mut tracker = tracker(&rpc, &dir).await;
-        tracker.observe(&[]).await.unwrap();
-        let cursor = tracker.client.get_sync_height().await.unwrap();
-        // What a round leaves when the node answered "not found".
-        tracker
-            .client
-            .import_notes(&[NoteFile::ExpectedNote {
-                details: spawn.clone().into(),
-                sync_hint: NoteSyncHint::new(cursor.child(), spawn.metadata().tag()),
-            }])
-            .await
-            .unwrap();
-        tracker.tracked.insert(spawn.id());
-        assert_eq!(seen(&mut tracker, &spawn).await, NoteObservation::Pending);
-        assert_eq!(
-            tracker.lookup(std::slice::from_ref(&spawn)).await.unwrap()[&spawn.id()],
-            NoteObservation::Committed
-        );
-        assert_eq!(seen(&mut tracker, &spawn).await, NoteObservation::Committed);
-        // The maker spends it: the next round sees it.
-        rpc.mock_chain
-            .write()
-            .add_pending_executed_transaction(&spend)
-            .unwrap();
-        rpc.prove_block();
-        assert_eq!(seen(&mut tracker, &spawn).await, NoteObservation::Consumed);
-    }
-
-    /// The cap's lookup decides every due note with one note lookup: one on
-    /// chain, one not.
-    #[tokio::test]
-    async fn sdk_tracker_looks_up_every_due_note_in_one_call() {
-        let (spawn, _, rpc) = spawned_note().await;
-        let missing = note(740, NoteType::Private);
-        let dir = tempfile::tempdir().unwrap();
-        let mut tracker = tracker(&rpc, &dir).await;
-        tracker.observe(&[]).await.unwrap();
-        let calls = rpc.get_notes_by_id_call_count();
-        let found = tracker
-            .lookup(&[spawn.clone(), missing.clone()])
-            .await
-            .unwrap();
-        assert_eq!(rpc.get_notes_by_id_call_count(), calls + 1);
-        assert_eq!(found[&spawn.id()], NoteObservation::Committed);
-        assert_eq!(found[&missing.id()], NoteObservation::Pending);
-        // Nothing due: no call.
-        assert!(tracker.lookup(&[]).await.unwrap().is_empty());
-        assert_eq!(rpc.get_notes_by_id_call_count(), calls + 1);
-    }
-
-    async fn seen(tracker: &mut SdkTracker, note: &Note) -> NoteObservation {
-        tracker.observe(std::slice::from_ref(note)).await.unwrap()[&note.id()]
-    }
-
-    /// A stored record of another note with the same details can't be
-    /// replaced by an import: the new note is decided by an exact lookup, and
-    /// the round goes on for every other note.
-    #[tokio::test]
-    async fn sdk_tracker_decides_a_note_sharing_details_with_a_record_by_lookup() {
-        use miden_protocol::transaction::RawOutputNote;
-        let old = note(730, NoteType::Public);
-        let new = note(730, NoteType::Private);
-        assert_eq!(old.details_commitment(), new.details_commitment());
-        assert_ne!(old.id(), new.id());
-        let good = note(731, NoteType::Private);
-        let mut builder = MockChain::builder();
-        for committed in [&old, &new, &good] {
-            builder.add_output_note(RawOutputNote::Full(committed.clone()));
-        }
+        builder.add_output_note(RawOutputNote::Full(landed.clone()));
         let rpc = Arc::new(MockRpcApi::new(builder.build().unwrap()));
-        let dir = tempfile::tempdir().unwrap();
-        let mut tracker = tracker(&rpc, &dir).await;
-        assert_eq!(
-            tracker.observe(std::slice::from_ref(&old)).await.unwrap()[&old.id()],
-            NoteObservation::Committed
-        );
+        let mut tracker = DirectTracker::new(rpc);
         for _ in 0..2 {
-            let seen = tracker.observe(&[new.clone(), good.clone()]).await.unwrap();
-            assert_eq!(seen[&new.id()], NoteObservation::Committed);
-            assert_eq!(seen[&good.id()], NoteObservation::Committed);
+            let seen = tracker
+                .observe(&[landed.clone(), other.clone()])
+                .await
+                .unwrap();
+            assert_eq!(seen[&landed.id()], NoteObservation::Committed);
+            assert_eq!(seen[&other.id()], NoteObservation::Pending);
         }
     }
 
-    /// A node error on the cap's lookup cancels nothing; the next round
-    /// tries again.
+    /// A node that does not answer cancels nothing, even with the cap due;
+    /// the next round decides.
     #[tokio::test]
     #[ignore = "requires SOLVER_TEST_DATABASE_URL"]
-    async fn a_failed_cap_lookup_cancels_nothing() {
+    async fn a_failed_round_caps_nothing() {
         let mut f = fixture().await;
         let order = note(1, NoteType::Private);
         f.accept(1, &order, 0).await;
         f.chain.state().tip = 100;
         f.age(3600).await;
-        f.chain.state().lookup_fails = true;
-        f.watcher.round().await.unwrap();
-        assert_eq!(f.chain.state().lookups, 1);
+        f.chain.state().down = true;
+        assert!(f.watcher.round().await.is_err());
         assert_eq!(f.status(&order).await, "active");
         assert_eq!(f.statuses().await.len(), 1, "LIVE only");
 
-        f.chain.state().lookup_fails = false;
+        f.chain.state().down = false;
         f.watcher.round().await.unwrap();
         assert_eq!(f.status(&order).await, "stopped");
     }
 
-    /// An unconfirmed order whose note the tracker can never read is still
-    /// decided once the cap is due, by its exact lookup.
+    /// A note the node's answer can't be read for is not capped: no answer
+    /// is not "not on chain". It is counted as unobserved instead, and only
+    /// its own window can close it (next test).
     #[tokio::test]
     #[ignore = "requires SOLVER_TEST_DATABASE_URL"]
-    async fn the_cap_decides_an_unreadable_note() {
+    async fn an_unreadable_note_is_not_capped() {
         let mut f = fixture().await;
-        let (missing, landed) = (note(1, NoteType::Private), note(2, NoteType::Private));
-        f.accept(1, &missing, 0).await;
-        f.accept(2, &landed, 0).await;
-        f.chain.commit(&landed, 3);
-        for order in [&missing, &landed] {
-            f.chain.state().unreadable.insert(order.id());
-        }
+        let (unreadable, missing) = (note(1, NoteType::Private), note(2, NoteType::Private));
+        f.accept(1, &unreadable, 0).await;
+        f.accept(2, &missing, 0).await;
+        f.chain.state().unreadable.insert(unreadable.id());
         f.chain.state().tip = 100;
-        // Not due yet: no decision for either.
-        f.watcher.round().await.unwrap();
-        assert_eq!(f.chain.state().lookups, 0);
-        // The process-wide gauge is shared with other tests' rounds: read the
-        // watcher's own count.
-        assert_eq!(f.watcher.unobserved, 2);
         f.age(3600).await;
         f.watcher.round().await.unwrap();
-        // Both in one call.
-        assert_eq!(f.chain.state().lookups, 1);
+        // The process-wide gauge is shared with other tests' rounds: read the
+        // watcher's own count.
+        assert_eq!(f.watcher.unobserved, 1);
+        assert_eq!(f.status(&unreadable).await, "active");
         assert_eq!(f.status(&missing).await, "stopped");
-        assert_eq!(f.status(&landed).await, "active");
+    }
+
+    /// A note that has not read for the cap's whole window, while other notes
+    /// read, is closed the way the cap closes a missing note. The window
+    /// starts at the first round that could not read it.
+    #[tokio::test]
+    #[ignore = "requires SOLVER_TEST_DATABASE_URL"]
+    async fn a_note_unreadable_for_the_caps_window_is_closed() {
+        let mut f = fixture().await;
+        f.watcher = Watcher::new(
+            f.db.pool.clone(),
+            f.chain.clone(),
+            f.watcher.book_tx.clone(),
+        )
+        .with_cap(UnconfirmedCap {
+            secs: 0,
+            blocks: 20,
+        });
+        let (bad, good) = (note(1, NoteType::Private), note(2, NoteType::Private));
+        // Accepted far ahead, so the cap itself never comes due here.
+        f.accept(1, &bad, 1_000).await;
+        f.accept(2, &good, 1_000).await;
+        f.chain.state().unreadable.insert(bad.id());
+
+        f.chain.state().tip = 10;
+        f.watcher.round().await.unwrap();
+        f.chain.state().tip = 29;
+        f.watcher.round().await.unwrap();
+        assert_eq!(f.status(&bad).await, "active", "19 blocks: not yet");
+        let before = f.statuses().await.len();
+
+        f.chain.state().tip = 30;
+        f.watcher.round().await.unwrap();
+        assert_eq!(f.status(&bad).await, "stopped");
+        assert_eq!(f.status(&good).await, "active");
+        let statuses = f.statuses().await;
+        assert_eq!(statuses.len(), before + 1);
+        let (_, state, reason) = statuses.last().unwrap();
+        assert_eq!(*state, proto::OrderState::Cancelled);
+        assert_eq!(reason, maker_db::NOTE_NOT_RECEIVED);
+        // Not asked about again: it is no longer pending.
+        f.chain.state().tip = 60;
+        f.watcher.round().await.unwrap();
+        assert_eq!(f.watcher.unobserved, 0);
+    }
+
+    /// The window needs its time as well as its blocks, restarts when the
+    /// note reads once, and never closes a note while no other note reads
+    /// (that is what a node upgrade looks like), nor one a settlement holds.
+    #[tokio::test]
+    #[ignore = "requires SOLVER_TEST_DATABASE_URL"]
+    async fn an_unreadable_note_needs_the_whole_window_and_other_notes_reading() {
+        let mut f = fixture().await;
+        let cap = |secs| UnconfirmedCap { secs, blocks: 20 };
+        let rewatch = |f: &mut Fixture, secs| {
+            f.watcher = Watcher::new(
+                f.db.pool.clone(),
+                f.chain.clone(),
+                f.watcher.book_tx.clone(),
+            )
+            .with_cap(cap(secs));
+        };
+        let (bad, good) = (note(1, NoteType::Private), note(2, NoteType::Private));
+        f.accept(1, &bad, 1_000).await;
+        f.accept(2, &good, 1_000).await;
+        f.chain.state().unreadable.insert(bad.id());
+
+        // Blocks pass, time does not.
+        rewatch(&mut f, 3_600);
+        f.chain.state().tip = 10;
+        f.watcher.round().await.unwrap();
+        f.chain.state().tip = 100;
+        f.watcher.round().await.unwrap();
+        assert_eq!(f.status(&bad).await, "active");
+
+        // It reads once: the window starts again from the next failure.
+        rewatch(&mut f, 0);
+        f.chain.state().tip = 110;
+        f.watcher.round().await.unwrap();
+        f.chain.state().unreadable.remove(&bad.id());
+        f.chain.state().tip = 125;
+        f.watcher.round().await.unwrap();
+        f.chain.state().unreadable.insert(bad.id());
+        f.chain.state().tip = 126;
+        f.watcher.round().await.unwrap();
+        f.chain.state().tip = 145;
+        f.watcher.round().await.unwrap();
+        assert_eq!(
+            f.status(&bad).await,
+            "active",
+            "19 blocks since it failed again"
+        );
+
+        // A settlement holds it: that settlement decides it.
+        f.set_status(&bad, "settling").await;
+        f.chain.state().tip = 146;
+        f.watcher.round().await.unwrap();
+        assert_eq!(f.status(&bad).await, "settling");
+
+        // Nothing else reads (here: the only other note is unreadable too).
+        f.set_status(&bad, "active").await;
+        f.chain.state().unreadable.insert(good.id());
+        f.chain.state().tip = 300;
+        f.watcher.round().await.unwrap();
+        assert_eq!(f.watcher.unobserved, 2);
+        assert_eq!(f.status(&bad).await, "active");
+        assert_eq!(f.status(&good).await, "active");
+
+        // The other note reads again: the bad one's window has long passed.
+        f.chain.state().unreadable.remove(&good.id());
+        f.chain.state().tip = 301;
+        f.watcher.round().await.unwrap();
+        assert_eq!(f.status(&bad).await, "stopped");
+        assert_eq!(f.status(&good).await, "active");
     }
 
     /// The cap tells a maker nothing about an order it cancelled itself.
@@ -2000,12 +1757,12 @@ mod tests {
         assert_eq!(f.statuses().await.len(), 1, "LIVE only, no CANCELLED");
     }
 
-    /// Every due note is decided by one lookup call, however many there are,
-    /// and a note the answer can't be read for waits without holding up the
-    /// others.
+    /// Every due note is decided by the round's one observation, however
+    /// many there are, and a note the answer can't be read for waits without
+    /// holding up the others.
     #[tokio::test]
     #[ignore = "requires SOLVER_TEST_DATABASE_URL"]
-    async fn every_due_note_takes_one_lookup() {
+    async fn every_due_note_is_decided_in_one_round() {
         let mut f = fixture().await;
         let orders: Vec<_> = (1..=20)
             .map(|serial| note(serial, NoteType::Private))
@@ -2016,12 +1773,12 @@ mod tests {
         let (unreadable, missing) = orders.split_at(19);
         f.chain
             .state()
-            .failing_lookups
+            .unreadable
             .extend(unreadable.iter().map(Note::id));
         f.chain.state().tip = 100;
         f.age(3600).await;
         f.watcher.round().await.unwrap();
-        assert_eq!(f.chain.state().lookups, 1);
+        assert_eq!(f.chain.state().observes, 1);
         assert_eq!(f.status(&missing[0]).await, "stopped");
         for order in unreadable {
             assert_eq!(f.status(order).await, "active");

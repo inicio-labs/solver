@@ -169,6 +169,15 @@ pub struct UnconfirmedCap {
     pub blocks: u32,
 }
 
+/// The first round that could not read a note.
+#[derive(Clone, Copy, Debug)]
+struct FirstFailure {
+    /// Monotonic, so a wall-clock change can't end the window early.
+    at: std::time::Instant,
+    /// The tip that round read.
+    block: BlockNumber,
+}
+
 impl Default for UnconfirmedCap {
     fn default() -> Self {
         Self {
@@ -189,6 +198,30 @@ impl UnconfirmedCap {
             && u64::from(synced.as_u32())
                 >= u64::from(accept_block.as_u32()) + u64::from(self.blocks)
     }
+
+    /// Whether a note has failed to read for the cap's whole window: its time
+    /// and its blocks, counted from the first round that could not read it.
+    fn due_unread(&self, first: FirstFailure, synced: Option<BlockNumber>) -> bool {
+        let Some(synced) = synced else {
+            return false;
+        };
+        first.at.elapsed().as_secs_f64() >= self.secs as f64
+            && u64::from(synced.as_u32())
+                >= u64::from(first.block.as_u32()) + u64::from(self.blocks)
+    }
+}
+
+/// The calls one round makes: the notes in batches of `limit`, and each note
+/// that did not decode last round alone, so it can't send the other notes of
+/// a batch one by one again.
+fn lookup_plan(ids: Vec<NoteId>, unreadable: &HashSet<NoteId>, limit: usize) -> Vec<Vec<NoteId>> {
+    let (alone, batched): (Vec<NoteId>, Vec<NoteId>) =
+        ids.into_iter().partition(|id| unreadable.contains(id));
+    batched
+        .chunks(limit.max(1))
+        .map(<[NoteId]>::to_vec)
+        .chain(alone.into_iter().map(|id| vec![id]))
+        .collect()
 }
 
 /// Whether the node answered a lookup with something that did not decode.
@@ -208,11 +241,22 @@ fn is_decode_error(error: &RpcError) -> bool {
 /// no client store, so a round costs the same after any uptime (#139).
 ///
 /// A round reads the chain tip first, then looks the notes up by ID, then
-/// checks the spends of the notes it found. The node only moves forward, so
-/// every answer is at least as new as the block published for intake.
+/// checks the spends of the notes it found. This assumes one node, which
+/// only moves forward: every answer is then at least as new as the block
+/// published for intake. Behind a load balancer a replica can lag the tip
+/// read first. A lagging lookup only delays an activation, a lagging spend
+/// check leaves a spent order to the spend watch, and the cap's block margin
+/// (20 by default) keeps a lagging replica from capping a note that landed.
+///
+/// A note whose answer does not decode fails its whole batch, which is then
+/// asked note by note. Such a note is remembered and asked alone from the
+/// next round on, so it costs one extra call a round instead of one call for
+/// every note in its batch. It is forgotten once it reads or is no longer
+/// asked about.
 pub struct DirectTracker {
     rpc: Arc<dyn NodeRpcClient>,
     last_sync: Option<SyncRead>,
+    unreadable: HashSet<NoteId>,
 }
 
 impl DirectTracker {
@@ -220,6 +264,7 @@ impl DirectTracker {
         Self {
             rpc,
             last_sync: None,
+            unreadable: HashSet::new(),
         }
     }
 
@@ -282,6 +327,7 @@ impl MakerTracker for DirectTracker {
         };
         if notes.is_empty() {
             self.last_sync = Some(read);
+            self.unreadable.clear();
             return Ok(HashMap::new());
         }
 
@@ -293,8 +339,8 @@ impl MakerTracker for DirectTracker {
             .into_iter()
             .collect();
         let (mut found, mut unreadable) = (HashMap::new(), HashSet::new());
-        for batch in ids.chunks(limit) {
-            let (batch_found, batch_unreadable) = self.lookup_batch(batch).await?;
+        for batch in lookup_plan(ids, &self.unreadable, limit) {
+            let (batch_found, batch_unreadable) = self.lookup_batch(&batch).await?;
             found.extend(batch_found);
             unreadable.extend(batch_unreadable);
         }
@@ -335,6 +381,9 @@ impl MakerTracker for DirectTracker {
             observed.insert(note.id(), state);
         }
         self.last_sync = Some(read);
+        // Only this round's: a note that read, or is no longer asked about,
+        // goes back to the batches.
+        self.unreadable = unreadable;
         Ok(observed)
     }
 }
@@ -365,6 +414,10 @@ pub struct Watcher<T> {
     cap: UnconfirmedCap,
     /// Pending notes the last round could not read; `/metrics` shows it.
     unobserved: usize,
+    /// The first failure of each note that has not read since. A note that
+    /// reads, or is no longer pending, is dropped; the map is rebuilt every
+    /// successful round.
+    unread_since: HashMap<NoteId, FirstFailure>,
 }
 
 impl<T: MakerTracker> Watcher<T> {
@@ -376,6 +429,7 @@ impl<T: MakerTracker> Watcher<T> {
             height: SyncedHeight::default(),
             cap: UnconfirmedCap::default(),
             unobserved: 0,
+            unread_since: HashMap::new(),
         }
     }
 
@@ -426,12 +480,50 @@ impl<T: MakerTracker> Watcher<T> {
         }
         let synced = read.map(|read| read.block);
 
+        // A note keeps the time and block of the first round that could not
+        // read it, for as long as no round reads it.
+        let now = std::time::Instant::now();
+        let mut unread_since = HashMap::new();
+        if let Some(synced) = synced {
+            for submission in pending
+                .iter()
+                .filter(|s| !observations.contains_key(&s.note.id()))
+            {
+                let id = submission.note.id();
+                let first = self.unread_since.get(&id).copied().unwrap_or(FirstFailure {
+                    at: now,
+                    block: synced,
+                });
+                unread_since.insert(id, first);
+            }
+        }
+        self.unread_since = unread_since;
+        // Other notes read this round, so the node answers in a form we can
+        // read: a note that still fails is that note's own record, not a
+        // node upgrade (which fails every note).
+        let others_read = !observations.is_empty();
+
         let mut activations = Vec::new();
         let mut rejections = Vec::new();
         let mut capped = Vec::new();
+        let mut unreadable = Vec::new();
         for submission in pending {
-            // An unread note gets no decision this round, cap or not.
             let Some(&observation) = observations.get(&submission.note.id()) else {
+                // Unread for the cap's whole window, while other notes read:
+                // closed as the cap closes a missing note. Until then it gets
+                // no decision.
+                let first = self.unread_since.get(&submission.note.id()).copied();
+                if others_read
+                    && !submission.root_settling
+                    && first.is_some_and(|first| self.cap.due_unread(first, synced))
+                {
+                    tracing::warn!(
+                        maker_id = submission.maker_id,
+                        note_id = %submission.note.id(),
+                        "maker note unreadable for the cap's window; closing its lineage"
+                    );
+                    unreadable.push(submission);
+                }
                 continue;
             };
             // Still not on chain once the cap is due: cancelled. A root a
@@ -450,28 +542,44 @@ impl<T: MakerTracker> Watcher<T> {
                 NoteObservation::Pending => {}
             }
         }
-        if !activations.is_empty() || !rejections.is_empty() || !capped.is_empty() {
-            let writes = (activations.clone(), rejections.clone(), capped.clone());
-            let done = self
+        if !activations.is_empty()
+            || !rejections.is_empty()
+            || !capped.is_empty()
+            || !unreadable.is_empty()
+        {
+            let writes = (
+                activations.clone(),
+                rejections.clone(),
+                capped.clone(),
+                unreadable.clone(),
+            );
+            let (done, unreadable_cancels) = self
                 .pool
                 .write_book_with(&self.book_tx, move |conn| {
-                    let (activations, rejections, capped) = writes;
-                    maker_db::prelock_watcher_tx(conn, &activations, &rejections, &capped)?;
+                    let (activations, rejections, capped, unreadable) = writes;
+                    let closing: Vec<_> = capped.iter().chain(&unreadable).cloned().collect();
+                    maker_db::prelock_watcher_tx(conn, &activations, &rejections, &closing)?;
                     let rejected = maker_db::reject_tx(conn, &rejections)?;
                     let (stopped, cap_cancels) = maker_db::close_unconfirmed_tx(
                         conn,
                         &capped,
                         maker_db::Close::NoteNotReceived,
                     )?;
+                    let (unreadable_stopped, unreadable_cancels) = maker_db::close_unconfirmed_tx(
+                        conn,
+                        &unreadable,
+                        maker_db::Close::NoteNotReceived,
+                    )?;
                     let mut activated = maker_db::activate_tx(conn, &activations, now_unix())?;
                     let mut update = std::mem::take(&mut activated.update);
                     update.removed.extend(rejected);
                     update.removed.extend(stopped);
+                    update.removed.extend(unreadable_stopped);
                     let done = maker_db::WatcherWrites {
                         activated,
                         cap_cancels,
                     };
-                    Ok((update, done))
+                    Ok((update, (done, unreadable_cancels)))
                 })
                 .await?;
             for submission in activations
@@ -486,10 +594,14 @@ impl<T: MakerTracker> Watcher<T> {
             for maker_id in &done.cap_cancels {
                 super::metrics::count(super::metrics::CAP_CANCELS, *maker_id);
             }
+            for maker_id in &unreadable_cancels {
+                super::metrics::count(super::metrics::UNREADABLE_CANCELS, *maker_id);
+            }
             tracing::info!(
                 activated = activations.len(),
                 rejected = rejections.len(),
                 capped = done.cap_cancels.len(),
+                unreadable = unreadable.len(),
                 "maker notes verified"
             );
         }
@@ -604,6 +716,36 @@ mod tests {
         ] {
             assert!(!is_decode_error(&error), "{error}");
         }
+    }
+
+    /// A note that did not decode last round is asked alone; the rest keep
+    /// their batches.
+    #[test]
+    fn a_note_that_did_not_decode_is_asked_alone() {
+        let ids: Vec<NoteId> = (1..=250)
+            .map(|serial| note(serial, NoteType::Private).id())
+            .collect();
+        let sizes = |plan: Vec<Vec<NoteId>>| plan.iter().map(Vec::len).collect::<Vec<_>>();
+        assert_eq!(
+            sizes(lookup_plan(ids.clone(), &HashSet::new(), 100)),
+            [100, 100, 50]
+        );
+
+        let bad = ids[7];
+        let plan = lookup_plan(ids.clone(), &HashSet::from([bad]), 100);
+        assert_eq!(plan.last(), Some(&vec![bad]));
+        assert_eq!(sizes(plan.clone()), [100, 100, 49, 1]);
+        assert_eq!(plan.concat().len(), 250, "every note is still asked once");
+        // A note that is no longer asked about costs nothing.
+        assert_eq!(
+            sizes(lookup_plan(
+                ids[..5].to_vec(),
+                &HashSet::from([ids[200]]),
+                100
+            )),
+            [5]
+        );
+        assert!(lookup_plan(Vec::new(), &HashSet::from([bad]), 100).is_empty());
     }
 
     /// The oldest-pending gauge keeps ageing between rounds: it is stored as
@@ -1459,8 +1601,9 @@ mod tests {
         assert_eq!(f.status(&order).await, "stopped");
     }
 
-    /// A note the node's answer can't be read for is never capped: no
-    /// answer is not "not on chain". It is counted as unobserved instead.
+    /// A note the node's answer can't be read for is not capped: no answer
+    /// is not "not on chain". It is counted as unobserved instead, and only
+    /// its own window can close it (next test).
     #[tokio::test]
     #[ignore = "requires SOLVER_TEST_DATABASE_URL"]
     async fn an_unreadable_note_is_not_capped() {
@@ -1477,6 +1620,120 @@ mod tests {
         assert_eq!(f.watcher.unobserved, 1);
         assert_eq!(f.status(&unreadable).await, "active");
         assert_eq!(f.status(&missing).await, "stopped");
+    }
+
+    /// A note that has not read for the cap's whole window, while other notes
+    /// read, is closed the way the cap closes a missing note. The window
+    /// starts at the first round that could not read it.
+    #[tokio::test]
+    #[ignore = "requires SOLVER_TEST_DATABASE_URL"]
+    async fn a_note_unreadable_for_the_caps_window_is_closed() {
+        let mut f = fixture().await;
+        f.watcher = Watcher::new(
+            f.db.pool.clone(),
+            f.chain.clone(),
+            f.watcher.book_tx.clone(),
+        )
+        .with_cap(UnconfirmedCap {
+            secs: 0,
+            blocks: 20,
+        });
+        let (bad, good) = (note(1, NoteType::Private), note(2, NoteType::Private));
+        // Accepted far ahead, so the cap itself never comes due here.
+        f.accept(1, &bad, 1_000).await;
+        f.accept(2, &good, 1_000).await;
+        f.chain.state().unreadable.insert(bad.id());
+
+        f.chain.state().tip = 10;
+        f.watcher.round().await.unwrap();
+        f.chain.state().tip = 29;
+        f.watcher.round().await.unwrap();
+        assert_eq!(f.status(&bad).await, "active", "19 blocks: not yet");
+        let before = f.statuses().await.len();
+
+        f.chain.state().tip = 30;
+        f.watcher.round().await.unwrap();
+        assert_eq!(f.status(&bad).await, "stopped");
+        assert_eq!(f.status(&good).await, "active");
+        let statuses = f.statuses().await;
+        assert_eq!(statuses.len(), before + 1);
+        let (_, state, reason) = statuses.last().unwrap();
+        assert_eq!(*state, proto::OrderState::Cancelled);
+        assert_eq!(reason, maker_db::NOTE_NOT_RECEIVED);
+        // Not asked about again: it is no longer pending.
+        f.chain.state().tip = 60;
+        f.watcher.round().await.unwrap();
+        assert_eq!(f.watcher.unobserved, 0);
+    }
+
+    /// The window needs its time as well as its blocks, restarts when the
+    /// note reads once, and never closes a note while no other note reads
+    /// (that is what a node upgrade looks like), nor one a settlement holds.
+    #[tokio::test]
+    #[ignore = "requires SOLVER_TEST_DATABASE_URL"]
+    async fn an_unreadable_note_needs_the_whole_window_and_other_notes_reading() {
+        let mut f = fixture().await;
+        let cap = |secs| UnconfirmedCap { secs, blocks: 20 };
+        let rewatch = |f: &mut Fixture, secs| {
+            f.watcher = Watcher::new(
+                f.db.pool.clone(),
+                f.chain.clone(),
+                f.watcher.book_tx.clone(),
+            )
+            .with_cap(cap(secs));
+        };
+        let (bad, good) = (note(1, NoteType::Private), note(2, NoteType::Private));
+        f.accept(1, &bad, 1_000).await;
+        f.accept(2, &good, 1_000).await;
+        f.chain.state().unreadable.insert(bad.id());
+
+        // Blocks pass, time does not.
+        rewatch(&mut f, 3_600);
+        f.chain.state().tip = 10;
+        f.watcher.round().await.unwrap();
+        f.chain.state().tip = 100;
+        f.watcher.round().await.unwrap();
+        assert_eq!(f.status(&bad).await, "active");
+
+        // It reads once: the window starts again from the next failure.
+        rewatch(&mut f, 0);
+        f.chain.state().tip = 110;
+        f.watcher.round().await.unwrap();
+        f.chain.state().unreadable.remove(&bad.id());
+        f.chain.state().tip = 125;
+        f.watcher.round().await.unwrap();
+        f.chain.state().unreadable.insert(bad.id());
+        f.chain.state().tip = 126;
+        f.watcher.round().await.unwrap();
+        f.chain.state().tip = 145;
+        f.watcher.round().await.unwrap();
+        assert_eq!(
+            f.status(&bad).await,
+            "active",
+            "19 blocks since it failed again"
+        );
+
+        // A settlement holds it: that settlement decides it.
+        f.set_status(&bad, "settling").await;
+        f.chain.state().tip = 146;
+        f.watcher.round().await.unwrap();
+        assert_eq!(f.status(&bad).await, "settling");
+
+        // Nothing else reads (here: the only other note is unreadable too).
+        f.set_status(&bad, "active").await;
+        f.chain.state().unreadable.insert(good.id());
+        f.chain.state().tip = 300;
+        f.watcher.round().await.unwrap();
+        assert_eq!(f.watcher.unobserved, 2);
+        assert_eq!(f.status(&bad).await, "active");
+        assert_eq!(f.status(&good).await, "active");
+
+        // The other note reads again: the bad one's window has long passed.
+        f.chain.state().unreadable.remove(&good.id());
+        f.chain.state().tip = 301;
+        f.watcher.round().await.unwrap();
+        assert_eq!(f.status(&bad).await, "stopped");
+        assert_eq!(f.status(&good).await, "active");
     }
 
     /// The cap tells a maker nothing about an order it cancelled itself.
